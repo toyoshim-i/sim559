@@ -297,3 +297,67 @@ fn test_gpio_ie_interrupt_and_rxd1_mux() {
     });
     assert_eq!(sim.memory.read_iram(0), 2);
 }
+
+#[test]
+fn test_timer3_capture_and_irq_and_watchdog() {
+    use sim559::cpu::ResetKind;
+    let mut sim = Simulator::new();
+    // Vector 0x003B (INT_NO_TMR3 = 7): INC R0; ORL T3_STAT, #0x10; RETI
+    // Vector 0x006B (INT_NO_WDOG = 13): INC R1; RETI
+    sim.load_binary(&[0x02, 0x01, 0x00], 0x0000, true);
+    sim.memory.code[0x003B..0x0041].copy_from_slice(&[0x08, 0x43, T3_STAT, 0x10, 0x32, 0x00]);
+    sim.memory.code[0x006B..0x006E].copy_from_slice(&[0x09, 0x32, 0x00]);
+
+    // Configure Timer3 capture mode on P1.2 (falling edge: cap_mode=2 => 0x80), CK_SE = 3000 (0x0BB8)
+    // T3_SETUP = bT3_EN_CK_SE -> write 0x0BB8 -> T3_SETUP = bT3_IE_ACT (0x10)
+    // T3_CTRL = 0x85 (cap falling | CNT_EN | MOD_CAP)
+    let main_prog = [
+        0x75, T3_SETUP, 0x01,
+        0x75, T3_CK_SE_L, 0xB8,
+        0x75, T3_CK_SE_H, 0x0B,
+        0x75, T3_SETUP, 0x10, // bT3_IE_ACT
+        0x75, T3_END_L, 0xFF,
+        0x75, T3_END_H, 0xFF,
+        0x75, T3_CTRL, 0x85,  // cap falling + CNT_EN + MOD_CAP
+        0x75, IE_EX, 0x82,    // IE_WDOG | IE_TMR3
+        0xD2, 0xAF,           // SETB EA
+        0x80, 0xFE,           // SJMP $
+    ];
+    sim.memory.code[0x0100..0x0100 + main_prog.len()].copy_from_slice(&main_prog);
+    sim.reset(ResetKind::PowerOn);
+
+    // Run until halt loop
+    sim.run(RunConfig {
+        max_instructions: Some(25),
+        stop_on_halt: true,
+        ..Default::default()
+    });
+
+    // Advance 3500 cycles so T3_COUNT increments once (> 3000)
+    sim.run(RunConfig {
+        max_cycles: Some(3500),
+        stop_on_halt: false,
+        ..Default::default()
+    });
+    assert_eq!(sim.memory.read_iram(0), 0);
+
+    // Falling edge on P1.2 (CAP3) MUST be captured even though T3_CK_SE = 3000!
+    sim.peripherals.gpio.set_external(1, 2, PinDrive::Low);
+    sim.run(RunConfig {
+        max_instructions: Some(10),
+        stop_on_halt: false,
+        ..Default::default()
+    });
+    assert_eq!(sim.memory.read_iram(0), 1);
+    assert_eq!(sim.peripherals.timers.t3_fifo.len(), 1);
+    assert_eq!(sim.peripherals.timers.t3_fifo[0], 1);
+
+    // Test Watchdog interrupt (WDOG_COUNT = 0xFF -> overflows after 262144 cycles)
+    sim.peripherals.wdog.count = 0xFF;
+    sim.run(RunConfig {
+        max_cycles: Some(262_200),
+        stop_on_halt: false,
+        ..Default::default()
+    });
+    assert_eq!(sim.memory.read_iram(1), 1);
+}

@@ -267,7 +267,8 @@ impl Peripherals {
             INT_NO_TMR2 => (self.timers.t2con & 0xC0) != 0,
             INT_NO_SPI0 => self.spi0.irq_pending(),
             INT_NO_TMR3 => {
-                ((self.timers.t3_setup & 0x80) != 0 && (self.timers.t3_stat & 0x10) != 0)
+                (((self.timers.t3_setup & 0x90) != 0) && ((self.timers.t3_stat & 0x10) != 0))
+                    || ((self.timers.t3_setup & 0x20) != 0 && (self.timers.t3_stat & 0x20) != 0)
                     || ((self.timers.t3_setup & 0x40) != 0 && (self.timers.t3_stat & 0x40) != 0)
                     || ((self.timers.t3_ctrl & 0x10) != 0 && (self.timers.t3_stat & 0x80) != 0)
             }

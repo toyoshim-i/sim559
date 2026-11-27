@@ -43,6 +43,7 @@ pub struct Timers {
     pub t3_dma_cn: u8,
     pub t3_dma_addr: u16,
     pub t3_fifo: Vec<u16>,
+    t3_active_duty: Option<u16>,
     t3_prescale_acc: u32,
     pub t3_pwm_state: bool,
 
@@ -92,6 +93,7 @@ impl Timers {
             t3_dma_cn: 0,
             t3_dma_addr: 0,
             t3_fifo: Vec::new(),
+            t3_active_duty: None,
             t3_prescale_acc: 0,
             t3_pwm_state: false,
             pwm_data: 0,
@@ -358,16 +360,20 @@ impl Timers {
         // Timer 3
         if (self.t3_ctrl & 0x04) != 0 {
             let div = (self.t3_ck_se & 0x0FFF).max(1) as u32;
+            let is_capture = (self.t3_ctrl & 0x01) != 0;
             self.t3_prescale_acc += cycles;
             while self.t3_prescale_acc >= div {
                 self.t3_prescale_acc -= div;
-                if (self.t3_ctrl & 0x01) == 0 {
+                if !is_capture {
                     // Timer / PWM mode
                     self.t3_count = self.t3_count.wrapping_add(1);
                     if self.t3_count >= self.t3_end {
                         self.t3_count = 0;
                         self.t3_stat |= 0x10; // bT3_IF_END
                         res.t3_overflows += 1;
+                        if !self.t3_fifo.is_empty() {
+                            self.t3_active_duty = Some(self.t3_fifo.remove(0));
+                        }
                         if (self.t3_ctrl & 0x10) != 0 && self.t3_dma_cn > 0 {
                             let lo = xram[self.t3_dma_addr as usize];
                             let hi = xram[self.t3_dma_addr.wrapping_add(1) as usize];
@@ -381,47 +387,61 @@ impl Timers {
                                 self.t3_stat |= 0x80; // bT3_IF_DMA_END
                             }
                         }
+                        if self.t3_fifo.len() <= 3 {
+                            self.t3_stat |= 0x20; // bT3_IF_FIFO_REQ
+                        }
                     }
-                    let duty = self.t3_fifo.first().copied().unwrap_or(self.t3_end / 2);
+                    let duty = self
+                        .t3_active_duty
+                        .or_else(|| self.t3_fifo.first().copied())
+                        .unwrap_or(self.t3_end / 2);
                     let active = self.t3_count < duty;
                     let polar = (self.t3_ctrl & 0x20) != 0;
                     self.t3_pwm_state = if polar { !active } else { active };
                 } else {
-                    // Capture mode
+                    // Capture mode: advance counter
                     self.t3_count = self.t3_count.wrapping_add(1);
                     if self.t3_count >= self.t3_end {
                         self.t3_count = 0;
                         self.t3_stat |= 0x10;
                         res.t3_overflows += 1;
                     }
-                    let cap_mode = (self.t3_ctrl >> 6) & 0x03;
-                    let triggered = match cap_mode {
-                        1 => edges.cap3.0 || edges.cap3.1,
-                        2 => edges.cap3.1,
-                        3 => edges.cap3.0,
-                        _ => false,
-                    };
-                    if triggered {
-                        if self.t3_fifo.len() < 8 {
-                            self.t3_fifo.push(self.t3_count);
-                        } else {
-                            self.t3_stat |= 0x40; // bT3_IF_FIFO_OV
-                        }
-                        if (self.t3_ctrl & 0x10) != 0 && self.t3_dma_cn > 0 {
-                            let val = self.t3_fifo.remove(0).to_le_bytes();
-                            xram[self.t3_dma_addr as usize] = val[0];
-                            xram[self.t3_dma_addr.wrapping_add(1) as usize] = val[1];
-                            self.t3_dma_addr = self.t3_dma_addr.wrapping_add(2);
-                            self.t3_dma_cn -= 1;
-                            if self.t3_dma_cn == 0 {
-                                self.t3_stat |= 0x80;
-                            }
-                        }
-                        self.t3_count = 0;
-                        self.t3_stat |= 0x10;
-                    }
                 }
             }
+
+            // Capture edge check runs once per simulator tick outside the prescaler loop
+            if is_capture {
+                let cap_mode = (self.t3_ctrl >> 6) & 0x03;
+                let triggered = match cap_mode {
+                    1 => edges.cap3.0 || edges.cap3.1,
+                    2 => edges.cap3.1,
+                    3 => edges.cap3.0,
+                    _ => false,
+                };
+                if triggered {
+                    if self.t3_fifo.len() < 8 {
+                        self.t3_fifo.push(self.t3_count);
+                    } else {
+                        self.t3_stat |= 0x40; // bT3_IF_FIFO_OV
+                    }
+                    if self.t3_fifo.len() >= 4 {
+                        self.t3_stat |= 0x20; // bT3_IF_FIFO_REQ
+                    }
+                    if (self.t3_ctrl & 0x10) != 0 && self.t3_dma_cn > 0 && !self.t3_fifo.is_empty() {
+                        let val = self.t3_fifo.remove(0).to_le_bytes();
+                        xram[self.t3_dma_addr as usize] = val[0];
+                        xram[self.t3_dma_addr.wrapping_add(1) as usize] = val[1];
+                        self.t3_dma_addr = self.t3_dma_addr.wrapping_add(2);
+                        self.t3_dma_cn -= 1;
+                        if self.t3_dma_cn == 0 {
+                            self.t3_stat |= 0x80;
+                        }
+                    }
+                    self.t3_count = 0;
+                    self.t3_stat |= 0x10;
+                }
+            }
+
             if (self.t3_ctrl & 0x09) == 0x08 {
                 let (port, pin) = if (gpio.pin_func & B_TMR3_PIN_X) != 0 {
                     (4, 2)
@@ -565,6 +585,7 @@ impl Timers {
                     // bT3_CLR_ALL
                     self.t3_count = 0;
                     self.t3_fifo.clear();
+                    self.t3_active_duty = None;
                 }
             }
             T3_DMA_CN => {
