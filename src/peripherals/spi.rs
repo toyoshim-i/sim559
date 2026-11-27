@@ -81,6 +81,11 @@ impl Spi0 {
         } else {
             (byte & 0x80) != 0
         };
+        self.miso_state = if lsb_first {
+            (self.rx_byte & 1) != 0
+        } else {
+            (self.rx_byte & 0x80) != 0
+        };
     }
 
     pub fn tick(&mut self, cycles: u32, gpio: &mut Gpio) {
@@ -267,6 +272,7 @@ impl Spi1 {
         let mode3 = (self.ctrl & 0x08) != 0;
         self.sck_state = mode3;
         self.mosi_state = (byte & 0x80) != 0;
+        self.miso_state = (self.rx_byte & 0x80) != 0;
     }
 
     pub fn tick(&mut self, cycles: u32, gpio: &mut Gpio) {

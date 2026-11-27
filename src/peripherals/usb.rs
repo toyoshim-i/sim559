@@ -237,6 +237,41 @@ impl Usb {
         }
     }
 
+    fn device_ep_enabled(&self, ep: u8, is_in: bool) -> bool {
+        match ep {
+            0 => true,
+            1 => {
+                if is_in {
+                    (self.uep4_1_mod & 0x40) != 0
+                } else {
+                    (self.uep4_1_mod & 0x80) != 0
+                }
+            }
+            2 => {
+                if is_in {
+                    (self.uep2_3_mod & 0x04) != 0
+                } else {
+                    (self.uep2_3_mod & 0x08) != 0
+                }
+            }
+            3 => {
+                if is_in {
+                    (self.uep2_3_mod & 0x40) != 0
+                } else {
+                    (self.uep2_3_mod & 0x80) != 0
+                }
+            }
+            4 => {
+                if is_in {
+                    (self.uep4_1_mod & 0x04) != 0
+                } else {
+                    (self.uep4_1_mod & 0x08) != 0
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn device_transfer(
         &mut self,
         cycle: u64,
@@ -252,64 +287,90 @@ impl Usb {
             UsbToken::In => "IN",
             UsbToken::Setup => "SETUP",
         };
+        if (self.ctrl & 0x08) != 0 && (self.int_fg & 0x02) != 0 && token != UsbToken::Sof {
+            self.int_fg |= 0x80; // U_IS_NAK
+            self.int_st |= 0x80; // bUIS_IS_NAK
+            let log_bytes = if token == UsbToken::In { &[][..] } else { host_data };
+            self.push_log(cycle, "device", tok_name, ep, "NAK", log_bytes);
+            return UsbDeviceTransferOutcome {
+                handshake: "NAK".to_string(),
+                ep,
+                token: tok_name.to_string(),
+                rx_len: 0,
+                tx_data: Vec::new(),
+            };
+        }
+
         let ctrl = self.ep_ctrl[ep_idx];
         let mut tx_data = Vec::new();
         let mut rx_len = 0u8;
 
-        let handshake = match token {
-            UsbToken::Setup | UsbToken::Out => {
-                let r_res = ctrl & 0x0C;
-                if token == UsbToken::Out && r_res == 0x08 {
-                    "NAK"
-                } else if token == UsbToken::Out && r_res == 0x0C {
-                    "STALL"
-                } else if token == UsbToken::Out && r_res == 0x04 {
-                    "TIMEOUT"
-                } else {
-                    let dma = self.device_rx_dma_addr(ep_idx as u8);
-                    let len = host_data.len().min(64);
-                    for (i, &b) in host_data[..len].iter().enumerate() {
-                        xram[dma.wrapping_add(i as u16) as usize] = b;
-                    }
-                    self.dma_addr = dma.wrapping_add(len as u16);
-                    self.rx_len = len as u8;
-                    rx_len = len as u8;
-                    self.int_st = (token as u8) | (ep & 0x0F) | 0x40; // bUIS_TOG_OK
-                    self.int_fg |= 0x02 | 0x40; // UIF_TRANSFER | U_TOG_OK
-                    if (ctrl & 0x10) != 0 {
-                        self.ep_ctrl[ep_idx] ^= 0x80; // bUEP_AUTO_TOG
-                    }
-                    "ACK"
-                }
-            }
-            UsbToken::In => {
-                let t_res = ctrl & 0x03;
-                match t_res {
-                    0x00 => {
-                        let dma = self.device_tx_dma_addr(ep_idx as u8);
-                        let len = (self.ep_t_len[ep_idx] as usize).min(64);
-                        for i in 0..len {
-                            tx_data.push(xram[dma.wrapping_add(i as u16) as usize]);
+        let handshake = if token != UsbToken::Sof
+            && !self.device_ep_enabled(ep_idx as u8, token == UsbToken::In)
+        {
+            "TIMEOUT"
+        } else {
+            match token {
+                UsbToken::Setup | UsbToken::Out => {
+                    let r_res = ctrl & 0x0C;
+                    if token == UsbToken::Out && r_res == 0x08 {
+                        self.int_fg |= 0x80;
+                        self.int_st |= 0x80;
+                        "NAK"
+                    } else if token == UsbToken::Out && r_res == 0x0C {
+                        "STALL"
+                    } else if token == UsbToken::Out && r_res == 0x04 {
+                        "TIMEOUT"
+                    } else {
+                        let dma = self.device_rx_dma_addr(ep_idx as u8);
+                        let len = host_data.len().min(64);
+                        for (i, &b) in host_data[..len].iter().enumerate() {
+                            xram[dma.wrapping_add(i as u16) as usize] = b;
                         }
                         self.dma_addr = dma.wrapping_add(len as u16);
-                        self.int_st = (UsbToken::In as u8) | (ep & 0x0F) | 0x40;
-                        self.int_fg |= 0x02 | 0x40;
+                        self.rx_len = len as u8;
+                        rx_len = len as u8;
+                        self.int_st = (token as u8) | (ep & 0x0F) | 0x40; // bUIS_TOG_OK
+                        self.int_fg = (self.int_fg & !0x80) | 0x02 | 0x40; // UIF_TRANSFER | U_TOG_OK
                         if (ctrl & 0x10) != 0 {
-                            self.ep_ctrl[ep_idx] ^= 0x40; // bUEP_T_TOG
+                            self.ep_ctrl[ep_idx] ^= 0x80; // bUEP_AUTO_TOG
                         }
                         "ACK"
                     }
-                    0x01 => "TIMEOUT",
-                    0x03 => "STALL",
-                    _ => "NAK",
                 }
-            }
-            UsbToken::Sof => {
-                self.int_st = (UsbToken::Sof as u8) | (ep & 0x0F);
-                if (self.int_en & 0x80) != 0 {
-                    self.int_fg |= 0x02;
+                UsbToken::In => {
+                    let t_res = ctrl & 0x03;
+                    match t_res {
+                        0x00 => {
+                            let dma = self.device_tx_dma_addr(ep_idx as u8);
+                            let len = (self.ep_t_len[ep_idx] as usize).min(64);
+                            for i in 0..len {
+                                tx_data.push(xram[dma.wrapping_add(i as u16) as usize]);
+                            }
+                            self.dma_addr = dma.wrapping_add(len as u16);
+                            self.int_st = (UsbToken::In as u8) | (ep & 0x0F) | 0x40;
+                            self.int_fg = (self.int_fg & !0x80) | 0x02 | 0x40;
+                            if (ctrl & 0x10) != 0 {
+                                self.ep_ctrl[ep_idx] ^= 0x40; // bUEP_T_TOG
+                            }
+                            "ACK"
+                        }
+                        0x01 => "TIMEOUT",
+                        0x03 => "STALL",
+                        _ => {
+                            self.int_fg |= 0x80;
+                            self.int_st |= 0x80;
+                            "NAK"
+                        }
+                    }
                 }
-                "SOF"
+                UsbToken::Sof => {
+                    self.int_st = (UsbToken::Sof as u8) | (ep & 0x0F);
+                    if (self.int_en & 0x80) != 0 {
+                        self.int_fg |= 0x02;
+                    }
+                    "SOF"
+                }
             }
         };
 
@@ -331,11 +392,11 @@ impl Usb {
                 self.hub_st |= 0x08; // bUHS_H0_ATTACH
                 self.mis_st |= 0x01;
                 if low_speed {
-                    self.hub_st |= 0x04;
+                    self.hub_st = (self.hub_st | 0x04 | 0x01) & !0x02;
                     gpio.usb_dm_in = true;
                     gpio.usb_dp_in = false;
                 } else {
-                    self.hub_st &= !0x04;
+                    self.hub_st = (self.hub_st & !(0x04 | 0x01)) | 0x02;
                     gpio.usb_dp_in = true;
                     gpio.usb_dm_in = false;
                 }
@@ -350,11 +411,11 @@ impl Usb {
             self.hub_st |= 0x80; // bUHS_H1_ATTACH
             self.mis_st |= 0x02;
             if low_speed {
-                self.hub_st |= 0x40;
+                self.hub_st = (self.hub_st | 0x40 | 0x10) & !0x20;
                 gpio.usb_hm_in = true;
                 gpio.usb_hp_in = false;
             } else {
-                self.hub_st &= !0x40;
+                self.hub_st = (self.hub_st & !(0x40 | 0x10)) | 0x20;
                 gpio.usb_hp_in = true;
                 gpio.usb_hm_in = false;
             }
@@ -485,7 +546,7 @@ impl Usb {
             UEP2_T_LEN => if self.is_host_mode() { self.uh_ep_pid } else { self.ep_t_len[2] },
             UEP3_CTRL => self.ep_ctrl[3],
             UEP3_T_LEN => self.ep_t_len[3],
-            USB_INT_FG => self.int_fg,
+            USB_INT_FG => self.int_fg | (self.mis_st & 0x20),
             USB_INT_ST => self.int_st,
             USB_MIS_ST => self.mis_st,
             USB_HUB_ST => self.hub_st,
@@ -527,7 +588,11 @@ impl Usb {
             UEP3_T_LEN => self.ep_t_len[3] = val,
             USB_INT_FG => {
                 // Write 1 to clear lower 5 interrupt flags
-                self.int_fg &= !(val & 0x1F);
+                let clear = val & 0x1F;
+                self.int_fg &= !clear;
+                if (clear & 0x01) != 0 {
+                    self.mis_st &= !0x08; // clear bUMS_BUS_RESET
+                }
             }
             UEP0_CTRL => self.ep_ctrl[0] = val,
             UEP0_T_LEN => self.ep_t_len[0] = val,
@@ -554,6 +619,9 @@ impl Usb {
     pub fn clear_int_fg_bit(&mut self, bit: u8) {
         if bit < 5 {
             self.int_fg &= !(1 << bit);
+            if bit == 0 {
+                self.mis_st &= !0x08;
+            }
         }
     }
 

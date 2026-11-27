@@ -403,3 +403,91 @@ fn test_uart0_timer2_baud_xbus_aux_and_uart1_fifo_trigger() {
     sim.peripherals.uart1.rx_fifo.push_back(4);
     assert_eq!(sim.peripherals.uart1.iir() & 0x0F, 0x04); // U1_INT_RECV_RDY
 }
+
+#[test]
+fn test_usb_sie_status_int_busy_ep_mux_and_spi_miso_init() {
+    use sim559::peripherals::gpio::Gpio;
+
+    let mut sim = Simulator::new();
+    // 1. U_SIE_FREE mirrored into USB_INT_FG when idle
+    assert_eq!(sim.peripherals.usb.read_sfr(USB_INT_FG).unwrap() & 0x20, 0x20);
+
+    // 2. bUC_INT_BUSY auto-NAK while UIF_TRANSFER is still set
+    sim.peripherals.usb.write_sfr(USB_CTRL, 0x08); // bUC_INT_BUSY
+    sim.memory.xram[0x0100] = 0x99;
+    sim.peripherals.usb.write_xsfr(0x2448, 0x01); // UEP0_DMA_H = 0x01 -> 0x0100
+    sim.peripherals.usb.write_xsfr(0x2449, 0x00);
+    let ok = sim.peripherals.usb.device_transfer(
+        10,
+        UsbToken::Setup,
+        0,
+        &[0x80, 0x06, 0x00, 0x01],
+        &mut sim.memory.xram,
+    );
+    assert_eq!(ok.handshake, "ACK");
+    assert_eq!(sim.memory.xram[0x0100], 0x80);
+    let busy_nak = sim.peripherals.usb.device_transfer(
+        20,
+        UsbToken::Out,
+        0,
+        &[0x11, 0x22],
+        &mut sim.memory.xram,
+    );
+    assert_eq!(busy_nak.handshake, "NAK");
+    assert_eq!(sim.memory.xram[0x0100], 0x80); // untouched
+    assert_ne!(sim.peripherals.usb.read_sfr(USB_INT_FG).unwrap() & 0x80, 0);
+    assert_ne!(sim.peripherals.usb.read_sfr(USB_INT_ST).unwrap() & 0x80, 0);
+    // Clear UIF_TRANSFER then next ACK clears U_IS_NAK
+    sim.peripherals.usb.write_sfr(USB_INT_FG, 0x02);
+    let ok2 = sim
+        .peripherals
+        .usb
+        .device_transfer(30, UsbToken::Out, 0, &[0x44], &mut sim.memory.xram);
+    assert_eq!(ok2.handshake, "ACK");
+    assert_eq!(sim.peripherals.usb.read_sfr(USB_INT_FG).unwrap() & 0x80, 0);
+    sim.peripherals.usb.write_sfr(USB_INT_FG, 0x02);
+    sim.peripherals.usb.write_sfr(USB_CTRL, 0x00); // disable bUC_INT_BUSY for EP gating test
+
+    // 3. EP1..4 enable gating via UEP4_1_MOD / UEP2_3_MOD
+    let disabled =
+        sim.peripherals
+            .usb
+            .device_transfer(40, UsbToken::In, 1, &[], &mut sim.memory.xram);
+    assert_eq!(disabled.handshake, "TIMEOUT");
+    sim.peripherals.usb.write_xsfr(0x2446, 0x40); // bUEP1_TX_EN only
+    let tx_ok = sim
+        .peripherals
+        .usb
+        .device_transfer(50, UsbToken::In, 1, &[], &mut sim.memory.xram);
+    assert_eq!(tx_ok.handshake, "ACK");
+    let rx_disabled =
+        sim.peripherals
+            .usb
+            .device_transfer(60, UsbToken::Out, 1, &[0xAA], &mut sim.memory.xram);
+    assert_eq!(rx_disabled.handshake, "TIMEOUT");
+
+    // 4. USB_HUB_ST live pin bits and bUMS_BUS_RESET clearing
+    let mut gpio = Gpio::new();
+    sim.peripherals.usb.host_set_attach(70, 0, true, false, &mut gpio);
+    assert_eq!(sim.peripherals.usb.hub_st & 0x0F, 0x0A); // H0_ATTACH | DP_PIN
+    sim.peripherals.usb.host_set_attach(80, 1, true, true, &mut gpio);
+    assert_eq!(sim.peripherals.usb.hub_st & 0xF0, 0xD0); // H1_ATTACH | HM_LEVEL | HM_PIN
+    sim.peripherals.usb.trigger_bus_reset(85);
+    assert_ne!(sim.peripherals.usb.mis_st & 0x08, 0);
+    sim.peripherals.usb.write_sfr(USB_INT_FG, 0x01);
+    assert_eq!(sim.peripherals.usb.mis_st & 0x08, 0);
+
+    // 5. SPI0 & SPI1 MISO bit-0 immediate initialization
+    sim.peripherals.spi0.reset();
+    sim.peripherals.spi0.rx_queue.push_back(0x80); // MSB = 1
+    sim.peripherals.spi0.start_transfer(0x00);
+    assert!(sim.peripherals.spi0.miso_state);
+    sim.peripherals.spi0.setup = 0x08; // LSB first
+    sim.peripherals.spi0.rx_queue.push_back(0x01); // LSB = 1
+    sim.peripherals.spi0.start_transfer(0x00);
+    assert!(sim.peripherals.spi0.miso_state);
+    sim.peripherals.spi1.reset();
+    sim.peripherals.spi1.rx_queue.push_back(0x80);
+    sim.peripherals.spi1.start_transfer(0x00);
+    assert!(sim.peripherals.spi1.miso_state);
+}
