@@ -3,6 +3,7 @@ name = "sim559"
 version = "0.1.0"
 edition = "2021"
 description = "WCH CH559 (E8051) microcontroller simulator with VCD waveform output and agent-man MCP control"
+repository = "https://github.com/toyoshim-i/sim559"
 
 [dependencies]
 agent-man = { version = "0.6", features = ["mcp-stdio", "mcp-http"] }
