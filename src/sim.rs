@@ -163,8 +163,7 @@ impl<'a> CpuBus for SimBus<'a> {
     }
 
     fn ack_interrupt(&mut self, int_no: u8) {
-        let mut dummy_cpu = Cpu::new();
-        self.peripherals.ack_interrupt(int_no, &mut dummy_cpu);
+        self.peripherals.ack_interrupt(int_no);
     }
 
     fn on_watchpoint_iram(&mut self, addr: u8, is_write: bool) {
@@ -500,8 +499,6 @@ impl Simulator {
     pub fn step_one(&mut self, stop_on_halt: bool) -> (u32, Option<StopReason>) {
         self.apply_due_stimuli();
 
-        let pc_snapshot = self.cpu.pc;
-        let (disasm_str, _) = disassemble_one(pc_snapshot, |a| self.memory.read_code(a));
         let mut wp_hit = None;
 
         let step_res = {
@@ -519,6 +516,7 @@ impl Simulator {
             }
             res
         };
+        let (disasm_str, _) = disassemble_one(step_res.pc_before, |a| self.memory.read_code(a));
 
         if let Some(irq) = step_res.irq_taken {
             self.last_irq_taken = Some(irq);

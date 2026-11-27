@@ -319,7 +319,7 @@ impl Peripherals {
         None
     }
 
-    pub fn ack_interrupt(&mut self, int_no: u8, cpu: &mut Cpu) {
+    pub fn ack_interrupt(&mut self, int_no: u8) {
         match int_no {
             INT_NO_INT0 => {
                 if (self.timers.tcon & 0x01) != 0 {
@@ -334,7 +334,6 @@ impl Peripherals {
             }
             INT_NO_TMR1 => self.timers.tcon &= !0x80,
             INT_NO_GPIO => self.gpio.gpio_irq_pending = false,
-            INT_NO_WDOG => cpu.clock_cfg &= !B_WDOG_IF_TO,
             _ => {}
         }
     }

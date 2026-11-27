@@ -80,6 +80,7 @@ pub struct Cpu {
     pub ie_ex: u8,
     pub ip_ex: u8,
     pub active_irq_levels: Vec<bool>,
+    pub irq_inhibit_one: bool,
 
     // Diagnostics / counters
     pub cycles: u64,
@@ -120,6 +121,7 @@ impl Cpu {
             ie_ex: 0,
             ip_ex: 0,
             active_irq_levels: Vec::new(),
+            irq_inhibit_one: false,
             cycles: 0,
             instructions: 0,
             wdog_reset_pending: false,
@@ -149,6 +151,7 @@ impl Cpu {
         self.ie_ex = 0;
         self.ip_ex = 0;
         self.active_irq_levels.clear();
+        self.irq_inhibit_one = false;
         self.wdog_reset_pending = false;
         self.sw_reset_pending = false;
 
@@ -348,7 +351,10 @@ impl Cpu {
                 // Read-only: B_UART0_TX, B_UART0_RX, B_SAFE_MOD_ACT
                 self.xbus_aux = val & 0x1F;
             }
-            IE => self.ie = val,
+            IE => {
+                self.ie = val;
+                self.irq_inhibit_one = true;
+            }
             GLOBAL_CFG => {
                 if self.safe_mode_active() {
                     // B_BOOT_LOAD is read-only
@@ -369,7 +375,10 @@ impl Cpu {
                     self.clock_cfg = (self.clock_cfg & B_WDOG_IF_TO) | (val & !B_WDOG_IF_TO);
                 }
             }
-            IP => self.ip = val & 0x3F,
+            IP => {
+                self.ip = val & 0x3F;
+                self.irq_inhibit_one = true;
+            }
             PSW => {
                 self.psw = val;
                 self.update_parity();
@@ -378,8 +387,14 @@ impl Cpu {
                 self.acc = val;
                 self.update_parity();
             }
-            IE_EX => self.ie_ex = val,
-            IP_EX => self.ip_ex = val & 0x7F,
+            IE_EX => {
+                self.ie_ex = val;
+                self.irq_inhibit_one = true;
+            }
+            IP_EX => {
+                self.ip_ex = val & 0x7F;
+                self.irq_inhibit_one = true;
+            }
             SLEEP_CTRL => {
                 if self.safe_mode_active() {
                     self.sleep_ctrl = val;
@@ -555,20 +570,25 @@ impl Cpu {
     }
 
     pub fn step<BUS: CpuBus>(&mut self, bus: &mut BUS) -> StepResult {
-        // Check interrupts before fetching next instruction
+        // Check interrupts before fetching next instruction (unless inhibited for 1 instruction)
+        let inhibit = std::mem::take(&mut self.irq_inhibit_one);
         let mut irq_taken = None;
-        if let Some((int_no, high_prio)) = bus.poll_interrupts(self) {
-            if self.can_take_interrupt(high_prio) {
-                bus.ack_interrupt(int_no);
-                if int_no == INT_NO_WDOG {
-                    self.clock_cfg &= !B_WDOG_IF_TO;
+        let mut irq_cycles: u32 = 0;
+        if !inhibit {
+            if let Some((int_no, high_prio)) = bus.poll_interrupts(self) {
+                if self.can_take_interrupt(high_prio) {
+                    bus.ack_interrupt(int_no);
+                    if int_no == INT_NO_WDOG {
+                        self.clock_cfg &= !B_WDOG_IF_TO;
+                    }
+                    let ret = self.pc;
+                    self.push(bus, (ret & 0xFF) as u8);
+                    self.push(bus, (ret >> 8) as u8);
+                    self.active_irq_levels.push(high_prio);
+                    self.pc = interrupt_vector(int_no);
+                    irq_taken = Some(int_no);
+                    irq_cycles = 4;
                 }
-                let ret = self.pc;
-                self.push(bus, (ret & 0xFF) as u8);
-                self.push(bus, (ret >> 8) as u8);
-                self.active_irq_levels.push(high_prio);
-                self.pc = interrupt_vector(int_no);
-                irq_taken = Some(int_no);
             }
         }
 
@@ -751,6 +771,7 @@ impl Cpu {
                 let lo = self.pop(bus) as u16;
                 self.pc = (hi << 8) | lo;
                 self.active_irq_levels.pop();
+                self.irq_inhibit_one = true;
                 4
             }
             0x33 => {
@@ -1393,6 +1414,8 @@ impl Cpu {
                 1
             }
         };
+
+        let cycles = cycles + irq_cycles;
 
         if self.safe_mod_cycles > 0 {
             self.safe_mod_cycles = self.safe_mod_cycles.saturating_sub(cycles as u16);

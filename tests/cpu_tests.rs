@@ -167,3 +167,124 @@ fn test_interrupt_nesting_and_reti() {
     assert_eq!(sim.memory.read_iram(1), 0x22);
     assert!(sim.cpu.active_irq_levels.is_empty());
 }
+
+#[test]
+fn test_irq_trace_disasm_latency_and_reti_inhibit() {
+    use sim559::peripherals::gpio::PinDrive;
+
+    let mut sim = Simulator::new();
+    // 0x0000: LJMP 0x0100
+    sim.load_binary(&[0x02, 0x01, 0x00], 0x0000, true);
+    // 0x0003 (INT0): INC R0 (08); RETI (32)
+    sim.memory.code[0x0003..0x0005].copy_from_slice(&[0x08, 0x32]);
+    // 0x0100: MOV IE, #0x81 (75 A8 81) -> inhibits 1 instr
+    // 0x0103: INC A (04)
+    // 0x0104: INC A (04)
+    // 0x0105: SJMP $ (80 FE)
+    sim.memory.code[0x0100..0x0107]
+        .copy_from_slice(&[0x75, 0xA8, 0x81, 0x04, 0x04, 0x80, 0xFE]);
+    sim.reset(ResetKind::PowerOn);
+
+    // Continuous level-triggered INT0 (IT0=0, P3.2=Low)
+    sim.peripherals.gpio.set_external(3, 2, PinDrive::Low);
+
+    // Step 1: LJMP 0x0100
+    let (c1, _) = sim.step_one(false);
+    assert_eq!(c1, 4);
+    assert_eq!(sim.trace.back().unwrap().pc, 0x0000);
+    // Step 2: MOV IE, #0x81 (sets irq_inhibit_one)
+    let _ = sim.step_one(false);
+    let t2 = sim.trace.back().unwrap().clone();
+    assert_eq!(t2.pc, 0x0100);
+    assert_eq!(t2.irq_taken, None);
+    // Step 3: 0x0103 INC A MUST execute before INT0 fires
+    let _ = sim.step_one(false);
+    let t3 = sim.trace.back().unwrap().clone();
+    assert_eq!(t3.pc, 0x0103);
+    assert_eq!(t3.irq_taken, None);
+    assert_eq!(sim.cpu.acc, 1);
+    // Step 4: Now INT0 fires -> executes INC R0 at 0x0003 with +4 IRQ entry cycles
+    let (c4, _) = sim.step_one(false);
+    let t4 = sim.trace.back().unwrap().clone();
+    assert_eq!(t4.irq_taken, Some(0));
+    assert_eq!(t4.pc, 0x0003);
+    assert_eq!(c4, 5); // 1 (INC R0) + 4 (IRQ entry)
+    assert_eq!(t4.disasm, "INC R0");
+    assert_eq!(sim.memory.read_iram(0), 1);
+    // Step 5: RETI -> returns to 0x0104 and inhibits IRQ for 1 instruction
+    let _ = sim.step_one(false);
+    assert_eq!(sim.trace.back().unwrap().pc, 0x0004);
+    assert_eq!(sim.cpu.pc, 0x0104);
+    // Step 6: 0x0104 INC A MUST execute despite continuous low INT0
+    let _ = sim.step_one(false);
+    let t6 = sim.trace.back().unwrap().clone();
+    assert_eq!(t6.pc, 0x0104);
+    assert_eq!(t6.irq_taken, None);
+    assert_eq!(sim.cpu.acc, 2);
+    // Step 7: INT0 re-enters at 0x0003
+    let _ = sim.step_one(false);
+    let t7 = sim.trace.back().unwrap().clone();
+    assert_eq!(t7.irq_taken, Some(0));
+    assert_eq!(t7.pc, 0x0003);
+    assert_eq!(t7.disasm, "INC R0");
+    assert_eq!(sim.memory.read_iram(0), 2);
+}
+
+#[test]
+fn test_extra_opcodes_and_sw_reset_keep() {
+    use sim559::sfr::{B_SW_RESET, GLOBAL_CFG, P2, RESET_KEEP, SAFE_MOD};
+
+    let mut sim = Simulator::new();
+    let clean_prog = [
+        0x90, 0x00, 0x50,       // 0x0000: MOV DPTR, #0x0050
+        0x74, 0x01,             // 0x0003: MOV A, #0x01
+        0x93,                   // 0x0005: MOVC A, @A+DPTR -> 0xAB
+        0xF5, 0x30,             // 0x0006: MOV 0x30, A
+        0x74, 0x02,             // 0x0008: MOV A, #0x02 (PC after MOVC = 0x000B; +2 = 0x000D)
+        0x83,                   // 0x000A: MOVC A, @A+PC -> reads code[0x000D] = 0xCD
+        0x80, 0x01,             // 0x000B: SJMP 0x000E
+        0xCD,                   // 0x000D: table byte
+        0xF5, 0x31,             // 0x000E: MOV 0x31, A (0xCD)
+        // XCHD A, @R0
+        0x78, 0x31,             // 0x0010: MOV R0, #0x31 (iram[0x31] == 0xCD)
+        0x74, 0x12,             // 0x0012: MOV A, #0x12
+        0xD6,                   // 0x0014: XCHD A, @R0 -> A=0x1D, iram[0x31]=0xC2
+        0xF5, 0x32,             // 0x0015: MOV 0x32, A (0x1D)
+        // MOVX @R0, A in pdata mode (P2=0x04, R0=0x10 -> xram[0x0410])
+        0x75, P2, 0x04,         // 0x0017: MOV P2, #0x04
+        0x78, 0x10,             // 0x001A: MOV R0, #0x10
+        0xF2,                   // 0x001C: MOVX @R0, A -> xram[0x0410] = 0x1D
+        // JBC 0x00 (bit 0 of 0x20), DJNZ R1, CJNE A
+        0x75, 0x20, 0x01,       // 0x001D: MOV 0x20, #0x01
+        0x10, 0x00, 0x01,       // 0x0020: JBC 0x00, +1 -> clears bit 0, jumps over NOP
+        0x00,                   // 0x0023: NOP (skipped)
+        0x79, 0x03,             // 0x0024: MOV R1, #0x03
+        0x04,                   // 0x0026: INC A
+        0xD9, 0xFD,             // 0x0027: DJNZ R1, -3 (loops 3 times: A = 0x1D + 3 = 0x20)
+        0xB4, 0x99, 0x02,       // 0x0029: CJNE A, #0x99, +2 (not equal -> skips MOV A, #0x00)
+        0x74, 0x00,             // 0x002C: MOV A, #0x00 (skipped)
+        0xF5, RESET_KEEP,       // 0x002E: MOV RESET_KEEP, A (0x20)
+        0x75, SAFE_MOD, 0x55,   // 0x0030: Safe mode unlock 1
+        0x75, SAFE_MOD, 0xAA,   // 0x0033: Safe mode unlock 2
+        0x75, GLOBAL_CFG, B_SW_RESET, // 0x0036: Trigger SW reset
+        0x80, 0xFE,             // 0x0039: SJMP $ (unreachable)
+    ];
+    sim.load_binary(&clean_prog, 0x0000, true);
+    sim.memory.code[0x0051] = 0xAB;
+    sim.reset(ResetKind::PowerOn);
+
+    // Run until PC wraps back to 0x0000 after B_SW_RESET
+    for _ in 0..30 {
+        sim.step_one(false);
+        if sim.cpu.instructions > 5 && sim.cpu.pc == 0x0000 {
+            break;
+        }
+    }
+    assert_eq!(sim.cpu.pc, 0x0000);
+    assert_eq!(sim.cpu.reset_keep, 0x20);
+    assert_eq!(sim.memory.read_iram(0x30), 0xAB);
+    assert_eq!(sim.memory.read_iram(0x31), 0xC2);
+    assert_eq!(sim.memory.read_iram(0x32), 0x1D);
+    assert_eq!(sim.memory.xram[0x0410], 0x1D);
+    assert_eq!(sim.memory.read_iram(0x20), 0x00);
+}
