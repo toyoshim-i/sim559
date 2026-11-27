@@ -72,8 +72,11 @@ impl Peripherals {
         cpu: &mut Cpu,
         memory: &mut Memory,
     ) {
+        let uart1_pin_mod = (self.uart1.ier >> 4) & 0x03;
+        let edges = self
+            .gpio
+            .sample_edges(&mut self.timers.tcon, uart1_pin_mod);
         self.gpio.clear_alt_outputs();
-        let edges = self.gpio.sample_edges(&mut self.timers.tcon);
 
         let tick_res = self
             .timers

@@ -304,7 +304,7 @@ impl Gpio {
     }
 
     /// Sample pin transitions for external interrupts (INT0/INT1/GPIO_IE) and timer/capture edge feeds.
-    pub fn sample_edges(&mut self, tcon: &mut u8) -> PinEdges {
+    pub fn sample_edges(&mut self, tcon: &mut u8, uart1_pin_mod: u8) -> PinEdges {
         let mut cur = [[false; 8]; 6];
         for (p, port_cur) in cur.iter_mut().enumerate() {
             for (b, slot) in port_cur.iter_mut().enumerate() {
@@ -348,7 +348,7 @@ impl Gpio {
         // GPIO_IE interrupts
         let edge_mode = (self.gpio_ie & 0x80) != 0;
         let rxd0_p = if (self.pin_func & 0x10) != 0 { (0, 2) } else { (3, 0) };
-        let rxd1_p = (2, 6);
+        let rxd1_p = if uart1_pin_mod == 1 { (4, 0) } else { (2, 6) };
         let checks = [
             (0x01, rxd0_p.0, rxd0_p.1, false),
             (0x02, 4usize, 1usize, false),

@@ -251,3 +251,49 @@ fn test_usb_device_and_host_dma() {
     assert_eq!(sim.peripherals.usb.rx_len, 4);
     assert_eq!(&sim.memory.xram[0x0200..0x0204], &[0xDE, 0xAD, 0xBE, 0xEF]);
 }
+
+#[test]
+fn test_gpio_ie_interrupt_and_rxd1_mux() {
+    use sim559::cpu::ResetKind;
+    let mut sim = Simulator::new();
+    // Vector 0x0063 (INT_NO_GPIO = 12): INC R0; RETI
+    // 0x0100: enable GPIO_IE edge mode on P1.4 (0x90) and RXD1 on P4.0 (SER1_IER = 0x10, GPIO_IE |= 0x40)
+    //         IE_EX |= 0x40 (IE_GPIO), EA = 1
+    sim.load_binary(&[0x02, 0x01, 0x00], 0x0000, true);
+    sim.memory.code[0x0063..0x0065].copy_from_slice(&[0x08, 0x32]); // INC R0; RETI
+    let main_prog = [
+        0x75, SER1_IER, 0x10, // UART1 pin_mod=1 => RXD1 on P4.0
+        0x75, GPIO_IE, 0xD0,  // bIE_IO_EDGE | bIE_RXD1_LO | bIE_P1_4_LO
+        0x75, IE_EX, 0x40,    // IE_GPIO
+        0xD2, 0xAF,           // SETB EA
+        0x80, 0xFE,           // SJMP $
+    ];
+    sim.memory.code[0x0100..0x0100 + main_prog.len()].copy_from_slice(&main_prog);
+    sim.reset(ResetKind::PowerOn);
+
+    // Run until halt loop
+    sim.run(RunConfig {
+        max_instructions: Some(15),
+        stop_on_halt: true,
+        ..Default::default()
+    });
+    assert_eq!(sim.memory.read_iram(0), 0);
+
+    // Drive P1.4 low -> triggers GPIO ISR once
+    sim.peripherals.gpio.set_external(1, 4, PinDrive::Low);
+    sim.run(RunConfig {
+        max_instructions: Some(15),
+        stop_on_halt: false,
+        ..Default::default()
+    });
+    assert_eq!(sim.memory.read_iram(0), 1);
+
+    // Drive P4.0 (remapped RXD1) low -> triggers GPIO ISR a second time
+    sim.peripherals.gpio.set_external(4, 0, PinDrive::Low);
+    sim.run(RunConfig {
+        max_instructions: Some(15),
+        stop_on_halt: false,
+        ..Default::default()
+    });
+    assert_eq!(sim.memory.read_iram(0), 2);
+}
