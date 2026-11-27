@@ -3,7 +3,6 @@ use crate::disasm::disassemble_one;
 use crate::loader::{decode_hex_bytes, FirmwareFormat};
 use crate::peripherals::gpio::PinDrive;
 use crate::peripherals::usb::UsbToken;
-use crate::sfr::sfr_name;
 use crate::sim::{RunConfig, Simulator, WatchpointTarget};
 use agent_man::mcp::{ParamType, Tool, ToolResult};
 use agent_man::{CategoryConfig, DocEngine};
@@ -19,6 +18,10 @@ fn json_ok(val: serde_json::Value) -> agent_man::mcp::HandlerResult<ToolResult> 
 
 fn err_res(msg: impl Into<String>) -> agent_man::mcp::HandlerResult<ToolResult> {
     ToolResult::error(msg).into()
+}
+
+fn lock_sim(sim: &Mutex<Simulator>) -> std::sync::MutexGuard<'_, Simulator> {
+    sim.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn parse_u16_arg(args: &serde_json::Value, key: &str) -> Result<Option<u16>, String> {
@@ -75,7 +78,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                     let format = FirmwareFormat::from_str_opt(args.get("format").and_then(|v| v.as_str()));
                     let base_addr = args.get("base_addr").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                     let do_reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
 
                     let res = if let Some(hex_text) = args.get("hex_content").and_then(|v| v.as_str()) {
                         s.load_intel_hex(hex_text, do_reset)
@@ -114,9 +117,9 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                         Some(k) => k,
                         None => return err_res("Invalid reset kind"),
                     };
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     s.reset(kind);
-                    json_ok(serde_json::to_value(s.state_snapshot()).unwrap())
+                    json_ok(serde_json::to_value(s.state_snapshot()).unwrap_or_default())
                 })
                 .build(),
         )?;
@@ -132,7 +135,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .example(json!({"count": 5}))
                 .handler(move |args| {
                     let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     let outcome = s.run(RunConfig {
                         max_instructions: Some(count),
                         stop_on_halt: false,
@@ -161,14 +164,24 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .handler(move |args| {
                     let max_cycles = args.get("max_cycles").and_then(|v| v.as_u64());
                     let max_instructions = args.get("max_instructions").and_then(|v| v.as_u64());
-                    let duration_us = args.get("duration_us").and_then(|v| v.as_f64());
+                    let duration_us = match args.get("duration_us") {
+                        Some(v) => match v.as_f64() {
+                            Some(d) if d.is_finite() && d > 0.0 && d <= 10_000_000.0 => Some(d),
+                            _ => {
+                                return err_res(
+                                    "'duration_us' must be a finite number in (0, 10_000_000]",
+                                )
+                            }
+                        },
+                        None => None,
+                    };
                     let stop_on_halt = args.get("stop_on_halt").and_then(|v| v.as_bool()).unwrap_or(true);
 
                     if max_cycles.is_none() && max_instructions.is_none() && duration_us.is_none() {
                         return err_res("Specify at least one of 'max_cycles', 'max_instructions', or 'duration_us'");
                     }
 
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     let outcome = s.run(RunConfig {
                         max_cycles,
                         max_instructions,
@@ -192,8 +205,8 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("mcp-tools")
                 .example(json!({}))
                 .handler(move |_args| {
-                    let s = sim.lock().unwrap();
-                    json_ok(serde_json::to_value(s.state_snapshot()).unwrap())
+                    let s = lock_sim(&sim);
+                    json_ok(serde_json::to_value(s.state_snapshot()).unwrap_or_default())
                 })
                 .build(),
         )?;
@@ -218,9 +231,17 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("mcp-tools")
                 .example(json!({"register": "acc", "value": 66}))
                 .handler(move |args| {
-                    let reg = args["register"].as_str().unwrap().to_ascii_lowercase();
-                    let val = args["value"].as_u64().unwrap();
-                    let mut s = sim.lock().unwrap();
+                    let Some(reg) = args
+                        .get("register")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_ascii_lowercase())
+                    else {
+                        return err_res("Missing 'register'");
+                    };
+                    let Some(val) = args.get("value").and_then(|v| v.as_u64()) else {
+                        return err_res("Missing 'value'");
+                    };
+                    let mut s = lock_sim(&sim);
                     match reg.as_str() {
                         "pc" => s.cpu.pc = val as u16,
                         "sp" => s.cpu.sp = val as u8,
@@ -239,7 +260,8 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                         }
                         _ => return err_res(format!("Unknown register '{reg}'")),
                     }
-                    json_ok(serde_json::to_value(s.state_snapshot()).unwrap())
+                    s.sample_vcd();
+                    json_ok(serde_json::to_value(s.state_snapshot()).unwrap_or_default())
                 })
                 .build(),
         )?;
@@ -256,10 +278,18 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("ch559-architecture")
                 .example(json!({"space": "xram", "address": 0, "length": 16}))
                 .handler(move |args| {
-                    let space = args["space"].as_str().unwrap();
-                    let addr = args["address"].as_u64().unwrap() as u16;
+                    let Some(space) = args.get("space").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'space'");
+                    };
+                    let Some(addr_u64) = args.get("address").and_then(|v| v.as_u64()) else {
+                        return err_res("Missing 'address'");
+                    };
+                    if space == "sfr" && !(0x80..=0xFF).contains(&addr_u64) {
+                        return err_res("SFR address must be in 0x80..=0xFF");
+                    }
+                    let addr = addr_u64 as u16;
                     let len = args.get("length").and_then(|v| v.as_u64()).unwrap_or(16).min(1024) as usize;
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     let s = &mut *s;
                     let mut bytes = Vec::with_capacity(len);
                     for i in 0..len {
@@ -269,7 +299,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                             "iram" => s.memory.read_iram(a as u8),
                             "xram" => s.peripherals.read_xdata(a, &s.memory),
                             "sfr" => {
-                                let sfr_addr = (a as u8) | 0x80;
+                                let sfr_addr = a as u8;
                                 if let Some(v) = s.cpu.read_cpu_sfr(sfr_addr) {
                                     v
                                 } else {
@@ -304,14 +334,27 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("ch559-architecture")
                 .example(json!({"space": "iram", "address": 48, "hex": "DE AD BE EF"}))
                 .handler(move |args| {
-                    let space = args["space"].as_str().unwrap();
-                    let addr = args["address"].as_u64().unwrap() as u16;
-                    let hex = args["hex"].as_str().unwrap();
+                    let Some(space) = args.get("space").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'space'");
+                    };
+                    let Some(addr_u64) = args.get("address").and_then(|v| v.as_u64()) else {
+                        return err_res("Missing 'address'");
+                    };
+                    let Some(hex) = args.get("hex").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'hex'");
+                    };
                     let bytes = match decode_hex_bytes(hex) {
                         Ok(b) => b,
                         Err(e) => return err_res(e),
                     };
-                    let mut s = sim.lock().unwrap();
+                    if space == "sfr"
+                        && (!(0x80..=0xFF).contains(&addr_u64)
+                            || addr_u64 + bytes.len() as u64 > 0x100)
+                    {
+                        return err_res("SFR write range must lie within 0x80..=0xFF");
+                    }
+                    let addr = addr_u64 as u16;
+                    let mut s = lock_sim(&sim);
                     let s = &mut *s;
                     for (i, &b) in bytes.iter().enumerate() {
                         let a = addr.wrapping_add(i as u16);
@@ -320,7 +363,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                             "iram" => s.memory.write_iram(a as u8, b),
                             "xram" => s.peripherals.write_xdata(a, b, &mut s.memory),
                             "sfr" => {
-                                let sfr_addr = (a as u8) | 0x80;
+                                let sfr_addr = a as u8;
                                 if !s.cpu.write_cpu_sfr(sfr_addr, b) {
                                     s.peripherals.write_sfr(
                                         sfr_addr,
@@ -334,6 +377,10 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                             _ => return err_res(format!("Unknown space '{space}'")),
                         }
                     }
+                    if s.cpu.sw_reset_pending {
+                        s.reset(ResetKind::Software);
+                    }
+                    s.sample_vcd();
                     json_ok(json!({"written": bytes.len(), "space": space, "address": format!("0x{addr:04X}")}))
                 })
                 .build(),
@@ -350,7 +397,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("E003")
                 .example(json!({"address": 0, "count": 8}))
                 .handler(move |args| {
-                    let s = sim.lock().unwrap();
+                    let s = lock_sim(&sim);
                     let mut addr = args.get("address").and_then(|v| v.as_u64()).map(|v| v as u16).unwrap_or(s.cpu.pc);
                     let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(16).min(256);
                     let mut lines = Vec::new();
@@ -384,12 +431,15 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .param("pin", ParamType::Integer { min: Some(0), max: Some(7) }, "GPIO pin (0..7)", false)
                 .param("on_read", ParamType::Boolean, "Trigger watchpoint on read", false)
                 .param("on_write", ParamType::Boolean, "Trigger watchpoint on write (default true)", false)
+                .param("id", ParamType::Integer { min: Some(1), max: None }, "Watchpoint ID to remove", false)
                 .see("mcp-tools")
                 .example(json!({"action": "add", "kind": "pc", "address": 16}))
                 .handler(move |args| {
-                    let action = args["action"].as_str().unwrap();
+                    let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'action'");
+                    };
                     let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("pc");
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     match action {
                         "add" => match kind {
                             "pc" => {
@@ -406,6 +456,9 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                                     Ok(None) => return err_res("Missing 'address'"),
                                     Err(e) => return err_res(e),
                                 };
+                                if kind == "sfr" && !(0x80..=0xFF).contains(&addr) {
+                                    return err_res("SFR watchpoint address must be in 0x80..=0xFF");
+                                }
                                 let on_read = args.get("on_read").and_then(|v| v.as_bool()).unwrap_or(false);
                                 let on_write = args.get("on_write").and_then(|v| v.as_bool()).unwrap_or(true);
                                 let target = match kind {
@@ -426,9 +479,17 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                             if kind == "pc" {
                                 if let Ok(Some(addr)) = parse_u16_arg(&args, "address") {
                                     s.breakpoints.remove(&addr);
+                                } else {
+                                    return err_res("Missing 'address' for PC breakpoint removal");
                                 }
-                            } else if let Some(id) = args.get("address").and_then(|v| v.as_u64()) {
+                            } else if let Some(id) = args.get("id").and_then(|v| v.as_u64()) {
+                                let before = s.watchpoints.len();
                                 s.watchpoints.retain(|w| w.id != id as usize);
+                                if s.watchpoints.len() == before {
+                                    return err_res(format!("Watchpoint ID {id} not found"));
+                                }
+                            } else {
+                                return err_res("Missing 'id' for watchpoint removal");
                             }
                         }
                         "clear" => {
@@ -457,7 +518,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("ch559-architecture")
                 .example(json!({"port": 1}))
                 .handler(move |args| {
-                    let s = sim.lock().unwrap();
+                    let s = lock_sim(&sim);
                     let g = &s.peripherals.gpio;
                     let filter_port = args.get("port").and_then(|v| v.as_u64()).map(|v| v as u8);
                     let mut ports = Vec::new();
@@ -507,14 +568,20 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("vcd-waveforms")
                 .example(json!({"port": 3, "pin": 2, "state": "low"}))
                 .handler(move |args| {
-                    let port = args["port"].as_u64().unwrap() as u8;
-                    let pin = args["pin"].as_u64().unwrap() as u8;
-                    let state = args["state"].as_str().unwrap();
+                    let Some(port) = args.get("port").and_then(|v| v.as_u64()).map(|v| v as u8) else {
+                        return err_res("Missing 'port'");
+                    };
+                    let Some(pin) = args.get("pin").and_then(|v| v.as_u64()).map(|v| v as u8) else {
+                        return err_res("Missing 'pin'");
+                    };
+                    let Some(state) = args.get("state").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'state'");
+                    };
                     let drive = match PinDrive::from_str_opt(state) {
                         Some(d) => d,
                         None => return err_res("Invalid pin state"),
                     };
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     s.peripherals.gpio.set_external(port, pin, drive);
                     s.sample_vcd();
                     let resolved = s.peripherals.gpio.resolve_pin(port, pin);
@@ -541,9 +608,13 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("mcp-tools")
                 .example(json!({"uart": 0, "action": "read_tx"}))
                 .handler(move |args| {
-                    let uart = args["uart"].as_u64().unwrap() as u8;
-                    let action = args["action"].as_str().unwrap();
-                    let mut s = sim.lock().unwrap();
+                    let Some(uart) = args.get("uart").and_then(|v| v.as_u64()).map(|v| v as u8) else {
+                        return err_res("Missing 'uart'");
+                    };
+                    let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'action'");
+                    };
+                    let mut s = lock_sim(&sim);
                     match action {
                         "read_tx" => {
                             let bytes = if uart == 0 {
@@ -601,9 +672,13 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("mcp-tools")
                 .example(json!({"spi": 0, "action": "set_loopback", "loopback": true}))
                 .handler(move |args| {
-                    let spi = args["spi"].as_u64().unwrap() as u8;
-                    let action = args["action"].as_str().unwrap();
-                    let mut s = sim.lock().unwrap();
+                    let Some(spi) = args.get("spi").and_then(|v| v.as_u64()).map(|v| v as u8) else {
+                        return err_res("Missing 'spi'");
+                    };
+                    let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'action'");
+                    };
+                    let mut s = lock_sim(&sim);
                     match action {
                         "read_tx" => {
                             let bytes = if spi == 0 {
@@ -666,8 +741,10 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("mcp-tools")
                 .example(json!({"channel": 0, "mv": 1650}))
                 .handler(move |args| {
-                    let ch = args["channel"].as_u64().unwrap() as u8;
-                    let mut s = sim.lock().unwrap();
+                    let Some(ch) = args.get("channel").and_then(|v| v.as_u64()).map(|v| v as u8) else {
+                        return err_res("Missing 'channel'");
+                    };
+                    let mut s = lock_sim(&sim);
                     if let Some(v) = args.get("value").and_then(|v| v.as_u64()) {
                         s.peripherals.adc.set_channel_raw(ch, v as u16);
                     } else if let Some(mv) = args.get("mv").and_then(|v| v.as_u64()) {
@@ -714,8 +791,10 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("usb-simulation")
                 .example(json!({"action": "bus_reset"}))
                 .handler(move |args| {
-                    let action = args["action"].as_str().unwrap();
-                    let mut s = sim.lock().unwrap();
+                    let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'action'");
+                    };
+                    let mut s = lock_sim(&sim);
                     let s = &mut *s;
                     match action {
                         "status" => {
@@ -770,7 +849,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                                 &mut s.memory.xram,
                             );
                             s.sample_vcd();
-                            json_ok(serde_json::to_value(out).unwrap())
+                            json_ok(serde_json::to_value(out).unwrap_or_default())
                         }
                         "host_attach" => {
                             let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
@@ -826,8 +905,10 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .see("vcd-waveforms")
                 .example(json!({"action": "status"}))
                 .handler(move |args| {
-                    let action = args["action"].as_str().unwrap();
-                    let mut s = sim.lock().unwrap();
+                    let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+                        return err_res("Missing 'action'");
+                    };
+                    let mut s = lock_sim(&sim);
                     match action {
                         "start" => {
                             let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
@@ -896,7 +977,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .example(json!({"json": "{\"events\":[{\"time_us\":10,\"type\":\"set_pin\",\"port\":3,\"pin\":2,\"state\":\"low\"}]}", "clear_existing": true}))
                 .handler(move |args| {
                     let clear = args.get("clear_existing").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let mut s = sim.lock().unwrap();
+                    let mut s = lock_sim(&sim);
                     let res = if let Some(j) = args.get("json").and_then(|v| v.as_str()) {
                         s.load_stimulus_json(j, clear)
                     } else if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
@@ -926,7 +1007,7 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
                 .example(json!({"limit": 16}))
                 .handler(move |args| {
                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
-                    let s = sim.lock().unwrap();
+                    let s = lock_sim(&sim);
                     let start = s.trace.len().saturating_sub(limit);
                     let entries: Vec<_> = s.trace.iter().skip(start).cloned().collect();
                     json_ok(json!({"entries": entries}))
@@ -935,6 +1016,5 @@ pub fn create_mcp_engine(sim: Arc<Mutex<Simulator>>) -> Result<DocEngine, agent_
         )?;
     }
 
-    let _ = sfr_name;
     Ok(engine)
 }

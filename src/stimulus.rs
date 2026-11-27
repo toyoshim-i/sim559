@@ -129,26 +129,26 @@ impl StimulusQueue {
             let trigger = if let Some(cyc) = ev.cycle {
                 TriggerAt::Cycle(cyc)
             } else if let Some(ns) = ev.time_ns {
-                if ns < 0.0 {
+                if !ns.is_finite() || ns < 0.0 {
                     return Err(StimulusError::Validation {
                         index: idx,
-                        reason: "time_ns must be >= 0".to_string(),
+                        reason: "time_ns must be a finite value >= 0".to_string(),
                     });
                 }
                 TriggerAt::TimePs((ns * 1000.0).round() as u128)
             } else if let Some(us) = ev.time_us {
-                if us < 0.0 {
+                if !us.is_finite() || us < 0.0 {
                     return Err(StimulusError::Validation {
                         index: idx,
-                        reason: "time_us must be >= 0".to_string(),
+                        reason: "time_us must be a finite value >= 0".to_string(),
                     });
                 }
                 TriggerAt::TimePs((us * 1_000_000.0).round() as u128)
             } else if let Some(ms) = ev.time_ms {
-                if ms < 0.0 {
+                if !ms.is_finite() || ms < 0.0 {
                     return Err(StimulusError::Validation {
                         index: idx,
-                        reason: "time_ms must be >= 0".to_string(),
+                        reason: "time_ms must be a finite value >= 0".to_string(),
                     });
                 }
                 TriggerAt::TimePs((ms * 1_000_000_000.0).round() as u128)

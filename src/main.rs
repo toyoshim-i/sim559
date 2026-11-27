@@ -145,7 +145,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let engine = create_mcp_engine(sim)?;
             if let Some(addr) = http {
                 let server = engine.serve_http(&addr)?;
-                eprintln!("sim559 MCP HTTP listening on http://{}", server.local_addr());
+                let bound = server.local_addr();
+                if !bound.ip().is_loopback() {
+                    eprintln!(
+                        "WARNING: sim559 MCP HTTP server bound to non-loopback address {bound} without authentication"
+                    );
+                }
+                eprintln!("sim559 MCP HTTP listening on http://{bound}");
                 let _ = server.join();
             } else {
                 engine.serve_stdio()?;

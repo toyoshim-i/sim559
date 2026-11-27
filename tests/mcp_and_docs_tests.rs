@@ -90,4 +90,96 @@ fn test_mcp_json_rpc_end_to_end() {
     let gpio_text = gpio["result"]["content"][0]["text"].as_str().unwrap();
     let gpio_val: Value = serde_json::from_str(gpio_text).unwrap();
     assert_eq!(gpio_val["ports"][0]["latch"], "0x42");
+
+    // Verify invalid run.duration_us (> 10s or non-positive) returns tool error cleanly
+    let bad_dur = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "run", "arguments": {"duration_us": 20_000_000.0}}),
+    );
+    assert!(bad_dur["result"]["isError"].as_bool().unwrap_or(false));
+
+    // Verify SFR range check on read_memory/write_memory/breakpoint
+    let bad_sfr = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "read_memory", "arguments": {"space": "sfr", "address": 16, "length": 1}}),
+    );
+    assert!(bad_sfr["result"]["isError"].as_bool().unwrap_or(false));
+
+    // write_memory + read_memory roundtrip on xram & sfr
+    let wr = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "write_memory", "arguments": {"space": "xram", "address": 16, "hex": "DE AD"}}),
+    );
+    assert!(!wr["result"]["isError"].as_bool().unwrap_or(false));
+    let rd = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "read_memory", "arguments": {"space": "xram", "address": 16, "length": 2}}),
+    );
+    let rd_val: Value = serde_json::from_str(rd["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rd_val["hex"], "DE AD");
+
+    // Watchpoint add + remove by id
+    let wp_add = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "breakpoint", "arguments": {"action": "add", "kind": "sfr", "address": 0x90}}),
+    );
+    assert!(!wp_add["result"]["isError"].as_bool().unwrap_or(false));
+    let wp_val: Value = serde_json::from_str(wp_add["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let wp_id = wp_val["watchpoints"][0]["id"].as_u64().unwrap();
+    let wp_rm = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "breakpoint", "arguments": {"action": "remove", "kind": "sfr", "id": wp_id}}),
+    );
+    let wp_rm_val: Value = serde_json::from_str(wp_rm["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(wp_rm_val["watchpoints"].as_array().unwrap().is_empty());
+
+    // usb_control, vcd_control, stimulus_load, trace_read smoke checks
+    let usb_st = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "usb_control", "arguments": {"action": "status"}}),
+    );
+    assert!(!usb_st["result"]["isError"].as_bool().unwrap_or(false));
+    let vcd_st = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "vcd_control", "arguments": {"action": "status"}}),
+    );
+    assert!(!vcd_st["result"]["isError"].as_bool().unwrap_or(false));
+    let stim = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "stimulus_load", "arguments": {"json": "{\"events\":[{\"time_us\":5,\"type\":\"set_pin\",\"port\":3,\"pin\":2,\"state\":\"low\"}]}"}}),
+    );
+    assert!(!stim["result"]["isError"].as_bool().unwrap_or(false));
+    let trace = rpc(
+        &engine,
+        "tools/call",
+        json!({"name": "trace_read", "arguments": {"limit": 4}}),
+    );
+    assert!(!trace["result"]["isError"].as_bool().unwrap_or(false));
+}
+
+#[test]
+fn test_loader_bin_bounds_and_stimulus_nonfinite() {
+    use sim559::loader::{load_firmware_file, FirmwareFormat};
+    use sim559::stimulus::StimulusQueue;
+
+    // Non-finite stimulus timestamp must fail cleanly
+    let mut sq = StimulusQueue::new();
+    let err = sq.load_json(r#"{"events":[{"time_us":1e400,"type":"set_pin","port":1,"pin":0,"state":"low"}]}"#, true);
+    assert!(err.is_err());
+
+    // Binary image exceeding 64 KB code space must be rejected
+    let tmp = std::env::temp_dir().join("sim559_oversize_test.bin");
+    std::fs::write(&tmp, vec![0xAA; 65537]).unwrap();
+    let res = load_firmware_file(&tmp, FirmwareFormat::Bin, 0);
+    let _ = std::fs::remove_file(&tmp);
+    assert!(res.is_err());
 }

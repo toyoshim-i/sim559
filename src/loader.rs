@@ -8,6 +8,8 @@ pub enum LoaderError {
     Io(#[from] std::io::Error),
     #[error("E002: Invalid Intel HEX at line {line}: {reason}")]
     InvalidHex { line: usize, reason: String },
+    #[error("Binary image exceeds 64 KB code address space (base=0x{base_addr:04X}, len={len})")]
+    ImageTooLarge { base_addr: u16, len: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,12 @@ pub fn load_firmware_file(
             parse_intel_hex(&text)
         }
         FirmwareFormat::Bin | FirmwareFormat::Auto => {
+            if (base_addr as usize) + bytes.len() > 65536 {
+                return Err(LoaderError::ImageTooLarge {
+                    base_addr,
+                    len: bytes.len(),
+                });
+            }
             Ok(FirmwareImage::from_segments(vec![(base_addr, bytes)]))
         }
     }
