@@ -23,6 +23,10 @@ pub struct Uart0 {
     rx_bits_left: u8,
     rx_baud_div_acc: u32,
     pub rx_pin_state: bool,
+
+    // Fixed-rate clock accumulators for Mode 0 (Fsys/12) and Mode 2 (Fsys/32 or /64)
+    mode0_cycle_acc: u32,
+    mode2_cycle_acc: u32,
 }
 
 impl Default for Uart0 {
@@ -49,6 +53,8 @@ impl Uart0 {
             rx_bits_left: 0,
             rx_baud_div_acc: 0,
             rx_pin_state: true,
+            mode0_cycle_acc: 0,
+            mode2_cycle_acc: 0,
         }
     }
 
@@ -63,45 +69,75 @@ impl Uart0 {
         if self.echo_stdout {
             eprint!("{}", val as char);
         }
-        // Start 10-bit frame: stop(1) << 9 | data << 1 | start(0)
-        self.tx_shift = (1u16 << 9) | ((val as u16) << 1);
-        self.tx_bits_left = 10;
+        let mode = (self.scon >> 6) & 0x03;
+        if mode == 0 {
+            self.tx_shift = val as u16;
+            self.tx_bits_left = 8;
+            self.tx_pin_state = (val & 1) != 0;
+        } else {
+            // Start 10-bit frame: stop(1) << 9 | data << 1 | start(0)
+            self.tx_shift = (1u16 << 9) | ((val as u16) << 1);
+            self.tx_bits_left = 10;
+            self.tx_pin_state = false; // start bit immediately
+        }
         self.tx_baud_div_acc = 0;
         self.tx_active = true;
-        self.tx_pin_state = false; // start bit immediately
     }
 
     pub fn inject_rx(&mut self, data: &[u8]) {
         self.rx_queue.extend(data);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
+        cycles: u32,
         smod: bool,
         t1_overflows: u32,
         t2_baud_ticks: u32,
-        t2_baud_enabled: bool,
+        t2_tclk: bool,
+        t2_rclk: bool,
         gpio: &mut Gpio,
     ) {
-        let ticks = if t2_baud_enabled {
-            t2_baud_ticks
-        } else {
-            t1_overflows
+        let mode = (self.scon >> 6) & 0x03;
+
+        let mut mode0_ticks = 0u32;
+        if mode == 0 {
+            self.mode0_cycle_acc += cycles;
+            while self.mode0_cycle_acc >= 12 {
+                self.mode0_cycle_acc -= 12;
+                mode0_ticks += 1;
+            }
+        }
+        let mut mode2_ticks = 0u32;
+        if mode == 2 {
+            let div = if smod { 32 } else { 64 };
+            self.mode2_cycle_acc += cycles;
+            while self.mode2_cycle_acc >= div {
+                self.mode2_cycle_acc -= div;
+                mode2_ticks += 1;
+            }
+        }
+
+        let (tx_ticks, tx_bit_ticks) = match mode {
+            0 => (mode0_ticks, 1),
+            2 => (mode2_ticks, 1),
+            _ if t2_tclk => (t2_baud_ticks, 16),
+            _ => (t1_overflows, if smod { 16 } else { 32 }),
         };
-        let bit_ticks: u32 = if t2_baud_enabled {
-            1
-        } else if smod {
-            16
-        } else {
-            32
+
+        let (rx_ticks, rx_bit_ticks) = match mode {
+            0 => (mode0_ticks, 1),
+            2 => (mode2_ticks, 1),
+            _ if t2_rclk => (t2_baud_ticks, 16),
+            _ => (t1_overflows, if smod { 16 } else { 32 }),
         };
 
         // Advance TX
         if self.tx_active {
-            // Even if timer ticks are 0 on this single instruction, advance by timer overflows.
-            self.tx_baud_div_acc += ticks;
-            while self.tx_baud_div_acc >= bit_ticks && self.tx_active {
-                self.tx_baud_div_acc -= bit_ticks;
+            self.tx_baud_div_acc += tx_ticks;
+            while self.tx_baud_div_acc >= tx_bit_ticks && self.tx_active {
+                self.tx_baud_div_acc -= tx_bit_ticks;
                 self.tx_shift >>= 1;
                 self.tx_bits_left -= 1;
                 if self.tx_bits_left == 0 {
@@ -120,18 +156,18 @@ impl Uart0 {
         if !self.rx_active {
             if let Some(byte) = self.rx_queue.pop_front() {
                 self.rx_shift = byte;
-                self.rx_bits_left = 10;
+                self.rx_bits_left = if mode == 0 { 8 } else { 10 };
                 self.rx_baud_div_acc = 0;
                 self.rx_active = true;
-                self.rx_pin_state = false;
+                self.rx_pin_state = if mode == 0 { (byte & 1) != 0 } else { false };
             } else {
                 self.rx_pin_state = true;
             }
         }
         if self.rx_active {
-            self.rx_baud_div_acc += ticks;
-            while self.rx_baud_div_acc >= bit_ticks && self.rx_active {
-                self.rx_baud_div_acc -= bit_ticks;
+            self.rx_baud_div_acc += rx_ticks;
+            while self.rx_baud_div_acc >= rx_bit_ticks && self.rx_active {
+                self.rx_baud_div_acc -= rx_bit_ticks;
                 self.rx_bits_left -= 1;
                 if self.rx_bits_left == 0 {
                     self.rx_active = false;
@@ -141,10 +177,11 @@ impl Uart0 {
                         self.sbuf_rx = self.rx_shift;
                         self.scon |= 0x01; // RI
                     }
-                } else if self.rx_bits_left == 1 {
+                } else if mode != 0 && self.rx_bits_left == 1 {
                     self.rx_pin_state = true; // stop bit
                 } else {
-                    let bit_idx = 9 - self.rx_bits_left;
+                    let total_data = if mode == 0 { 8 } else { 9 };
+                    let bit_idx = total_data - self.rx_bits_left;
                     self.rx_pin_state = ((self.rx_shift >> bit_idx) & 1) != 0;
                 }
             }
@@ -250,6 +287,26 @@ impl Uart1 {
         self.rx_inject_queue.extend(data);
     }
 
+    fn fifo_cap(&self) -> usize {
+        if (self.fcr & 0x01) != 0 {
+            8
+        } else {
+            1
+        }
+    }
+
+    fn rx_trigger_level(&self) -> usize {
+        if (self.fcr & 0x01) == 0 {
+            return 1;
+        }
+        match (self.fcr >> 6) & 0x03 {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => 7,
+        }
+    }
+
     fn cycles_per_bit(&self) -> u32 {
         let divisor = u16::from_le_bytes([self.dll, self.dlm]).max(1) as u32;
         let div = (self.div as u32).max(1);
@@ -318,7 +375,7 @@ impl Uart1 {
                 if self.rx_bits_left == 0 {
                     self.rx_active = false;
                     self.rx_pin_state = true;
-                    if self.rx_fifo.len() < 8 {
+                    if self.rx_fifo.len() < self.fifo_cap() {
                         self.rx_fifo.push_back(self.rx_shift);
                     } else {
                         self.lsr |= 0x02; // overrun
@@ -364,7 +421,7 @@ impl Uart1 {
         if (self.ier & 0x04) != 0 && (self.lsr & 0x1E) != 0 {
             return fifo_flag | 0x06;
         }
-        if (self.ier & 0x01) != 0 && !self.rx_fifo.is_empty() {
+        if (self.ier & 0x01) != 0 && self.rx_fifo.len() >= self.rx_trigger_level() {
             return fifo_flag | 0x04;
         }
         if (self.ier & 0x02) != 0 && self.tx_fifo.is_empty() {
@@ -467,7 +524,7 @@ impl Uart1 {
                     if self.echo_stdout {
                         eprint!("{}", val as char);
                     }
-                    if self.tx_fifo.len() < 8 {
+                    if self.tx_fifo.len() < self.fifo_cap() {
                         self.tx_fifo.push_back(val);
                     }
                     self.lsr &= !0x60;

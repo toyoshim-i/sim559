@@ -233,6 +233,17 @@ impl<'a> CpuBus for SimBus<'a> {
     fn port2_latch(&self) -> u8 {
         self.peripherals.gpio.ports[2].latch
     }
+
+    fn uart0_status_bits(&self) -> u8 {
+        let mut v = 0u8;
+        if self.peripherals.uart0.is_tx_busy() {
+            v |= crate::sfr::B_UART0_TX;
+        }
+        if self.peripherals.uart0.is_rx_busy() {
+            v |= crate::sfr::B_UART0_RX;
+        }
+        v
+    }
 }
 
 pub struct Simulator {

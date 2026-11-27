@@ -84,12 +84,15 @@ impl Peripherals {
         self.last_tick = tick_res.clone();
 
         let smod = (cpu.pcon & B_SMOD) != 0;
-        let t2_baud_en = (self.timers.t2con & 0x30) != 0;
+        let t2_tclk = (self.timers.t2con & 0x10) != 0;
+        let t2_rclk = (self.timers.t2con & 0x20) != 0;
         self.uart0.tick(
+            cycles,
             smod,
             tick_res.t1_overflows,
             tick_res.t2_baud_ticks,
-            t2_baud_en,
+            t2_tclk,
+            t2_rclk,
             &mut self.gpio,
         );
         self.uart1.tick(cycles, &mut self.gpio);

@@ -36,6 +36,7 @@ pub trait CpuBus {
     fn on_watchpoint_xdata(&mut self, addr: u16, is_write: bool);
     fn on_watchpoint_sfr(&mut self, addr: u8, is_write: bool);
     fn port2_latch(&self) -> u8;
+    fn uart0_status_bits(&self) -> u8;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,7 +405,11 @@ impl Cpu {
         } else {
             bus.on_watchpoint_sfr(addr, false);
             if let Some(v) = self.read_cpu_sfr(addr) {
-                v
+                if addr == XBUS_AUX {
+                    v | bus.uart0_status_bits()
+                } else {
+                    v
+                }
             } else {
                 bus.read_sfr(addr, rmw)
             }

@@ -361,3 +361,45 @@ fn test_timer3_capture_and_irq_and_watchdog() {
     });
     assert_eq!(sim.memory.read_iram(1), 1);
 }
+
+#[test]
+fn test_uart0_timer2_baud_xbus_aux_and_uart1_fifo_trigger() {
+    let mut sim = Simulator::new();
+    // UART0 Mode 1 with Timer2 TCLK=1 (T2CON = 0x14, RCAP2 = 0xFFFE => 2 T2 ticks * 16 = 32 T2 ticks = 128 cycles/bit)
+    // Send 'Z', read XBUS_AUX right after MOV SBUF, #'Z' -> bit 7 (B_UART0_TX) must be 1!
+    // Then wait for TI and verify cycles elapsed >= 1000 (16x baud divisor, not 1x!).
+    let code = [
+        0x75, SCON, 0x40,   // Mode 1
+        0x75, RCAP2L, 0xFE,
+        0x75, RCAP2H, 0xFF,
+        0x75, TL2, 0xFE,
+        0x75, TH2, 0xFF,
+        0x75, T2CON, 0x14,  // TCLK=1 | TR2=1
+        0x75, SBUF, b'Z',
+        0xE5, XBUS_AUX,     // MOV A, XBUS_AUX -> R0
+        0xF8,
+        0x30, 0x99, 0xFD,   // JNB TI, $
+        0x80, 0xFE,
+    ];
+    sim.load_binary(&code, 0, true);
+    let out = sim.run(RunConfig {
+        max_cycles: Some(5000),
+        stop_on_halt: true,
+        ..Default::default()
+    });
+    assert!(matches!(out.stop_reason, StopReason::HaltLoop { .. }));
+    assert_eq!(sim.memory.read_iram(0) & B_UART0_TX, B_UART0_TX);
+    assert_eq!(sim.peripherals.uart0.tx_log, b"Z");
+    assert!(out.total_cycles >= 1200, "expected 16x Timer2 baud timing, got {} cycles", out.total_cycles);
+
+    // UART1 FIFO trigger level = 4 bytes (FCR = 0x81, IER = 0x01)
+    sim.peripherals.uart1.reset();
+    sim.peripherals.uart1.write_sfr(SER1_FCR, 0x81);
+    sim.peripherals.uart1.write_sfr(SER1_IER, 0x01);
+    sim.peripherals.uart1.rx_fifo.push_back(1);
+    sim.peripherals.uart1.rx_fifo.push_back(2);
+    assert_eq!(sim.peripherals.uart1.iir() & 0x0F, 0x01); // not yet at trigger 4
+    sim.peripherals.uart1.rx_fifo.push_back(3);
+    sim.peripherals.uart1.rx_fifo.push_back(4);
+    assert_eq!(sim.peripherals.uart1.iir() & 0x0F, 0x04); // U1_INT_RECV_RDY
+}
