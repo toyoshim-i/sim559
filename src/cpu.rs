@@ -1,4 +1,5 @@
 use crate::sfr::*;
+use crate::timing::{instruction_timing, InstructionTimingInput, TimingProfile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetKind {
@@ -44,6 +45,7 @@ pub struct StepResult {
     pub pc_before: u16,
     pub opcode: u8,
     pub cycles: u32,
+    pub odd_penalty: u8,
     pub irq_taken: Option<u8>,
     pub invalid_opcode: bool,
     pub halted_loop: bool,
@@ -83,6 +85,8 @@ pub struct Cpu {
     pub irq_inhibit_one: bool,
 
     // Diagnostics / counters
+    pub timing_profile: TimingProfile,
+    pub prev_opcode: Option<u8>,
     pub cycles: u64,
     pub instructions: u64,
     pub wdog_reset_pending: bool,
@@ -122,6 +126,8 @@ impl Cpu {
             ip_ex: 0,
             active_irq_levels: Vec::new(),
             irq_inhibit_one: false,
+            timing_profile: TimingProfile::WchCh559,
+            prev_opcode: None,
             cycles: 0,
             instructions: 0,
             wdog_reset_pending: false,
@@ -154,6 +160,7 @@ impl Cpu {
         self.irq_inhibit_one = false;
         self.wdog_reset_pending = false;
         self.sw_reset_pending = false;
+        self.prev_opcode = None;
 
         match kind {
             ResetKind::PowerOn => {
@@ -594,41 +601,38 @@ impl Cpu {
 
         let pc_before = self.pc;
         let opcode = self.fetch8(bus);
-        let mut invalid_opcode = false;
+        let invalid_opcode = false;
+        let mut branch_taken = false;
+        let mut movc_addr: Option<u16> = None;
 
-        let cycles: u32 = match opcode {
-            0x00 => 1, // NOP
+        match opcode {
+            0x00 => {} // NOP
             0x01 | 0x21 | 0x41 | 0x61 | 0x81 | 0xA1 | 0xC1 | 0xE1 => {
                 // AJMP addr11
                 let lo = self.fetch8(bus) as u16;
                 let page = self.pc & 0xF800;
                 let hi = ((opcode as u16) >> 5) << 8;
                 self.pc = page | hi | lo;
-                3
             }
             0x02 => {
                 // LJMP addr16
                 self.pc = self.fetch16_be(bus);
-                4
             }
             0x03 => {
                 // RR A
                 self.acc = self.acc.rotate_right(1);
                 self.update_parity();
-                1
             }
             0x04 => {
                 // INC A
                 self.acc = self.acc.wrapping_add(1);
                 self.update_parity();
-                1
             }
             0x05 => {
                 // INC direct
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true).wrapping_add(1);
                 self.write_direct(bus, addr, v);
-                2
             }
             0x06 | 0x07 => {
                 // INC @Ri
@@ -636,14 +640,12 @@ impl Cpu {
                 let ptr = self.read_indirect(bus, r_addr);
                 let v = self.read_indirect(bus, ptr).wrapping_add(1);
                 self.write_indirect(bus, ptr, v);
-                2
             }
             0x08..=0x0F => {
                 // INC Rn
                 let r_addr = self.r_addr(opcode & 7);
                 let v = self.read_indirect(bus, r_addr).wrapping_add(1);
                 self.write_indirect(bus, r_addr, v);
-                1
             }
             0x10 => {
                 // JBC bit, rel
@@ -652,8 +654,8 @@ impl Cpu {
                 if self.read_bit(bus, bit, true) {
                     self.write_bit(bus, bit, false);
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0x11 | 0x31 | 0x51 | 0x71 | 0x91 | 0xB1 | 0xD1 | 0xF1 => {
                 // ACALL addr11
@@ -664,7 +666,6 @@ impl Cpu {
                 let page = self.pc & 0xF800;
                 let hi = ((opcode as u16) >> 5) << 8;
                 self.pc = page | hi | lo;
-                4
             }
             0x12 => {
                 // LCALL addr16
@@ -673,7 +674,6 @@ impl Cpu {
                 self.push(bus, (ret & 0xFF) as u8);
                 self.push(bus, (ret >> 8) as u8);
                 self.pc = target;
-                4
             }
             0x13 => {
                 // RRC A
@@ -682,20 +682,17 @@ impl Cpu {
                 self.acc = (self.acc >> 1) | old_cy;
                 self.set_cy(new_cy);
                 self.update_parity();
-                1
             }
             0x14 => {
                 // DEC A
                 self.acc = self.acc.wrapping_sub(1);
                 self.update_parity();
-                1
             }
             0x15 => {
                 // DEC direct
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true).wrapping_sub(1);
                 self.write_direct(bus, addr, v);
-                2
             }
             0x16 | 0x17 => {
                 // DEC @Ri
@@ -703,14 +700,12 @@ impl Cpu {
                 let ptr = self.read_indirect(bus, r_addr);
                 let v = self.read_indirect(bus, ptr).wrapping_sub(1);
                 self.write_indirect(bus, ptr, v);
-                2
             }
             0x18..=0x1F => {
                 // DEC Rn
                 let r_addr = self.r_addr(opcode & 7);
                 let v = self.read_indirect(bus, r_addr).wrapping_sub(1);
                 self.write_indirect(bus, r_addr, v);
-                1
             }
             0x20 => {
                 // JB bit, rel
@@ -718,43 +713,37 @@ impl Cpu {
                 let rel = self.fetch8(bus);
                 if self.read_bit(bus, bit, false) {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0x22 => {
                 // RET
                 let hi = self.pop(bus) as u16;
                 let lo = self.pop(bus) as u16;
                 self.pc = (hi << 8) | lo;
-                4
             }
             0x23 => {
                 // RL A
                 self.acc = self.acc.rotate_left(1);
                 self.update_parity();
-                1
             }
             0x24 => {
                 let imm = self.fetch8(bus);
                 self.add_acc(imm, false);
-                2
             }
             0x25 => {
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, false);
                 self.add_acc(v, false);
-                2
             }
             0x26 | 0x27 => {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 let v = self.read_indirect(bus, ptr);
                 self.add_acc(v, false);
-                1
             }
             0x28..=0x2F => {
                 let v = self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.add_acc(v, false);
-                1
             }
             0x30 => {
                 // JNB bit, rel
@@ -762,8 +751,8 @@ impl Cpu {
                 let rel = self.fetch8(bus);
                 if !self.read_bit(bus, bit, false) {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0x32 => {
                 // RETI
@@ -772,7 +761,6 @@ impl Cpu {
                 self.pc = (hi << 8) | lo;
                 self.active_irq_levels.pop();
                 self.irq_inhibit_one = true;
-                4
             }
             0x33 => {
                 // RLC A
@@ -781,44 +769,38 @@ impl Cpu {
                 self.acc = (self.acc << 1) | old_cy;
                 self.set_cy(new_cy);
                 self.update_parity();
-                1
             }
             0x34 => {
                 let imm = self.fetch8(bus);
                 self.add_acc(imm, self.cy());
-                2
             }
             0x35 => {
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, false);
                 self.add_acc(v, self.cy());
-                2
             }
             0x36 | 0x37 => {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 let v = self.read_indirect(bus, ptr);
                 self.add_acc(v, self.cy());
-                1
             }
             0x38..=0x3F => {
                 let v = self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.add_acc(v, self.cy());
-                1
             }
             0x40 => {
                 // JC rel
                 let rel = self.fetch8(bus);
                 if self.cy() {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                3
             }
             0x42 => {
                 // ORL direct, A
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true) | self.acc;
                 self.write_direct(bus, addr, v);
-                2
             }
             0x43 => {
                 // ORL direct, #data
@@ -826,44 +808,38 @@ impl Cpu {
                 let imm = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true) | imm;
                 self.write_direct(bus, addr, v);
-                3
             }
             0x44 => {
                 self.acc |= self.fetch8(bus);
                 self.update_parity();
-                2
             }
             0x45 => {
                 let addr = self.fetch8(bus);
                 self.acc |= self.read_direct(bus, addr, false);
                 self.update_parity();
-                2
             }
             0x46 | 0x47 => {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.acc |= self.read_indirect(bus, ptr);
                 self.update_parity();
-                1
             }
             0x48..=0x4F => {
                 self.acc |= self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.update_parity();
-                1
             }
             0x50 => {
                 // JNC rel
                 let rel = self.fetch8(bus);
                 if !self.cy() {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                3
             }
             0x52 => {
                 // ANL direct, A
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true) & self.acc;
                 self.write_direct(bus, addr, v);
-                2
             }
             0x53 => {
                 // ANL direct, #data
@@ -871,44 +847,38 @@ impl Cpu {
                 let imm = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true) & imm;
                 self.write_direct(bus, addr, v);
-                3
             }
             0x54 => {
                 self.acc &= self.fetch8(bus);
                 self.update_parity();
-                2
             }
             0x55 => {
                 let addr = self.fetch8(bus);
                 self.acc &= self.read_direct(bus, addr, false);
                 self.update_parity();
-                2
             }
             0x56 | 0x57 => {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.acc &= self.read_indirect(bus, ptr);
                 self.update_parity();
-                1
             }
             0x58..=0x5F => {
                 self.acc &= self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.update_parity();
-                1
             }
             0x60 => {
                 // JZ rel
                 let rel = self.fetch8(bus);
                 if self.acc == 0 {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                3
             }
             0x62 => {
                 // XRL direct, A
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true) ^ self.acc;
                 self.write_direct(bus, addr, v);
-                2
             }
             0x63 => {
                 // XRL direct, #data
@@ -916,96 +886,83 @@ impl Cpu {
                 let imm = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, true) ^ imm;
                 self.write_direct(bus, addr, v);
-                3
             }
             0x64 => {
                 self.acc ^= self.fetch8(bus);
                 self.update_parity();
-                2
             }
             0x65 => {
                 let addr = self.fetch8(bus);
                 self.acc ^= self.read_direct(bus, addr, false);
                 self.update_parity();
-                2
             }
             0x66 | 0x67 => {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.acc ^= self.read_indirect(bus, ptr);
                 self.update_parity();
-                1
             }
             0x68..=0x6F => {
                 self.acc ^= self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.update_parity();
-                1
             }
             0x70 => {
                 // JNZ rel
                 let rel = self.fetch8(bus);
                 if self.acc != 0 {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                3
             }
             0x72 => {
                 // ORL C, bit
                 let bit = self.fetch8(bus);
                 let v = self.read_bit(bus, bit, false);
                 self.set_cy(self.cy() || v);
-                2
             }
             0x73 => {
                 // JMP @A+DPTR
                 self.pc = self.active_dptr().wrapping_add(self.acc as u16);
-                3
             }
             0x74 => {
                 // MOV A, #data
                 self.acc = self.fetch8(bus);
                 self.update_parity();
-                2
             }
             0x75 => {
                 // MOV direct, #data
                 let addr = self.fetch8(bus);
                 let imm = self.fetch8(bus);
                 self.write_direct(bus, addr, imm);
-                3
             }
             0x76 | 0x77 => {
                 // MOV @Ri, #data
                 let imm = self.fetch8(bus);
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.write_indirect(bus, ptr, imm);
-                2
             }
             0x78..=0x7F => {
                 // MOV Rn, #data
                 let imm = self.fetch8(bus);
                 let r_addr = self.r_addr(opcode & 7);
                 self.write_indirect(bus, r_addr, imm);
-                2
             }
             0x80 => {
                 // SJMP rel
                 let rel = self.fetch8(bus);
                 self.rel_jump(rel);
-                3
             }
             0x82 => {
                 // ANL C, bit
                 let bit = self.fetch8(bus);
                 let v = self.read_bit(bus, bit, false);
                 self.set_cy(self.cy() && v);
-                2
             }
             0x83 => {
                 // MOVC A, @A+PC
                 let addr = self.pc.wrapping_add(self.acc as u16);
+                movc_addr = Some(addr);
                 self.acc = bus.read_code(addr);
                 self.update_parity();
-                3
             }
             0x84 => {
                 // DIV AB
@@ -1020,7 +977,6 @@ impl Cpu {
                 }
                 self.set_cy(false);
                 self.update_parity();
-                5
             }
             0x85 => {
                 // MOV dst_direct, src_direct  (encoding: 0x85 src dst)
@@ -1028,7 +984,6 @@ impl Cpu {
                 let dst = self.fetch8(bus);
                 let v = self.read_direct(bus, src, false);
                 self.write_direct(bus, dst, v);
-                3
             }
             0x86 | 0x87 => {
                 // MOV direct, @Ri
@@ -1036,75 +991,64 @@ impl Cpu {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 let v = self.read_indirect(bus, ptr);
                 self.write_direct(bus, dst, v);
-                2
             }
             0x88..=0x8F => {
                 // MOV direct, Rn
                 let dst = self.fetch8(bus);
                 let v = self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.write_direct(bus, dst, v);
-                2
             }
             0x90 => {
                 // MOV DPTR, #data16
                 let val = self.fetch16_be(bus);
                 self.set_active_dptr(val);
-                3
             }
             0x92 => {
                 // MOV bit, C
                 let bit = self.fetch8(bus);
                 self.write_bit(bus, bit, self.cy());
-                2
             }
             0x93 => {
                 // MOVC A, @A+DPTR
                 let addr = self.active_dptr().wrapping_add(self.acc as u16);
+                movc_addr = Some(addr);
                 self.acc = bus.read_code(addr);
                 self.update_parity();
-                3
             }
             0x94 => {
                 let imm = self.fetch8(bus);
                 self.subb_acc(imm);
-                2
             }
             0x95 => {
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, false);
                 self.subb_acc(v);
-                2
             }
             0x96 | 0x97 => {
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 let v = self.read_indirect(bus, ptr);
                 self.subb_acc(v);
-                1
             }
             0x98..=0x9F => {
                 let v = self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.subb_acc(v);
-                1
             }
             0xA0 => {
                 // ORL C, /bit
                 let bit = self.fetch8(bus);
                 let v = self.read_bit(bus, bit, false);
                 self.set_cy(self.cy() || !v);
-                2
             }
             0xA2 => {
                 // MOV C, bit
                 let bit = self.fetch8(bus);
                 let v = self.read_bit(bus, bit, false);
                 self.set_cy(v);
-                2
             }
             0xA3 => {
                 // INC DPTR
                 let next = self.active_dptr().wrapping_add(1);
                 self.set_active_dptr(next);
-                2
             }
             0xA4 => {
                 // MUL AB
@@ -1114,12 +1058,13 @@ impl Cpu {
                 self.set_cy(false);
                 self.set_ov(self.b != 0);
                 self.update_parity();
-                4
             }
             0xA5 => {
-                // Undefined opcode in MCS-51
-                invalid_opcode = true;
-                1
+                // CH55x XRAM fast copy: MOVX @DPTR1, A; INC DPTR1
+                let addr = self.dptr[1];
+                bus.write_xdata(addr, self.acc);
+                bus.on_watchpoint_xdata(addr, true);
+                self.dptr[1] = addr.wrapping_add(1);
             }
             0xA6 | 0xA7 => {
                 // MOV @Ri, direct
@@ -1127,7 +1072,6 @@ impl Cpu {
                 let v = self.read_direct(bus, src, false);
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.write_indirect(bus, ptr, v);
-                2
             }
             0xA8..=0xAF => {
                 // MOV Rn, direct
@@ -1135,26 +1079,22 @@ impl Cpu {
                 let v = self.read_direct(bus, src, false);
                 let r_addr = self.r_addr(opcode & 7);
                 self.write_indirect(bus, r_addr, v);
-                2
             }
             0xB0 => {
                 // ANL C, /bit
                 let bit = self.fetch8(bus);
                 let v = self.read_bit(bus, bit, false);
                 self.set_cy(self.cy() && !v);
-                2
             }
             0xB2 => {
                 // CPL bit
                 let bit = self.fetch8(bus);
                 let v = self.read_bit(bus, bit, true);
                 self.write_bit(bus, bit, !v);
-                2
             }
             0xB3 => {
                 // CPL C
                 self.set_cy(!self.cy());
-                1
             }
             0xB4 => {
                 // CJNE A, #data, rel
@@ -1163,8 +1103,8 @@ impl Cpu {
                 self.set_cy(self.acc < imm);
                 if self.acc != imm {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0xB5 => {
                 // CJNE A, direct, rel
@@ -1174,8 +1114,8 @@ impl Cpu {
                 self.set_cy(self.acc < v);
                 if self.acc != v {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0xB6 | 0xB7 => {
                 // CJNE @Ri, #data, rel
@@ -1186,8 +1126,8 @@ impl Cpu {
                 self.set_cy(v < imm);
                 if v != imm {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0xB8..=0xBF => {
                 // CJNE Rn, #data, rel
@@ -1197,32 +1137,28 @@ impl Cpu {
                 self.set_cy(v < imm);
                 if v != imm {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0xC0 => {
                 // PUSH direct
                 let addr = self.fetch8(bus);
                 let v = self.read_direct(bus, addr, false);
                 self.push(bus, v);
-                3
             }
             0xC2 => {
                 // CLR bit
                 let bit = self.fetch8(bus);
                 self.write_bit(bus, bit, false);
-                2
             }
             0xC3 => {
                 // CLR C
                 self.set_cy(false);
-                1
             }
             0xC4 => {
                 // SWAP A
                 self.acc = self.acc.rotate_left(4);
                 self.update_parity();
-                1
             }
             0xC5 => {
                 // XCH A, direct
@@ -1232,7 +1168,6 @@ impl Cpu {
                 self.acc = v;
                 self.write_direct(bus, addr, old);
                 self.update_parity();
-                2
             }
             0xC6 | 0xC7 => {
                 // XCH A, @Ri
@@ -1242,7 +1177,6 @@ impl Cpu {
                 self.acc = v;
                 self.write_indirect(bus, ptr, old);
                 self.update_parity();
-                1
             }
             0xC8..=0xCF => {
                 // XCH A, Rn
@@ -1252,25 +1186,21 @@ impl Cpu {
                 self.acc = v;
                 self.write_indirect(bus, r_addr, old);
                 self.update_parity();
-                1
             }
             0xD0 => {
                 // POP direct
                 let addr = self.fetch8(bus);
                 let v = self.pop(bus);
                 self.write_direct(bus, addr, v);
-                3
             }
             0xD2 => {
                 // SETB bit
                 let bit = self.fetch8(bus);
                 self.write_bit(bus, bit, true);
-                2
             }
             0xD3 => {
                 // SETB C
                 self.set_cy(true);
-                1
             }
             0xD4 => {
                 // DA A
@@ -1291,7 +1221,6 @@ impl Cpu {
                 self.acc = a as u8;
                 self.set_cy(cy);
                 self.update_parity();
-                1
             }
             0xD5 => {
                 // DJNZ direct, rel
@@ -1301,8 +1230,8 @@ impl Cpu {
                 self.write_direct(bus, addr, v);
                 if v != 0 {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                4
             }
             0xD6 | 0xD7 => {
                 // XCHD A, @Ri
@@ -1312,7 +1241,6 @@ impl Cpu {
                 self.acc = (self.acc & 0xF0) | (v & 0x0F);
                 self.write_indirect(bus, ptr, (v & 0xF0) | old_lo);
                 self.update_parity();
-                1
             }
             0xD8..=0xDF => {
                 // DJNZ Rn, rel
@@ -1322,8 +1250,8 @@ impl Cpu {
                 self.write_indirect(bus, r_addr, v);
                 if v != 0 {
                     self.rel_jump(rel);
+                    branch_taken = true;
                 }
-                3
             }
             0xE0 => {
                 // MOVX A, @DPTR
@@ -1334,7 +1262,6 @@ impl Cpu {
                     self.set_active_dptr(addr.wrapping_add(1));
                 }
                 self.update_parity();
-                3
             }
             0xE2 | 0xE3 => {
                 // MOVX A, @Ri (pdata)
@@ -1343,33 +1270,28 @@ impl Cpu {
                 self.acc = bus.read_xdata(addr);
                 bus.on_watchpoint_xdata(addr, false);
                 self.update_parity();
-                3
             }
             0xE4 => {
                 // CLR A
                 self.acc = 0;
                 self.update_parity();
-                1
             }
             0xE5 => {
                 // MOV A, direct
                 let addr = self.fetch8(bus);
                 self.acc = self.read_direct(bus, addr, false);
                 self.update_parity();
-                2
             }
             0xE6 | 0xE7 => {
                 // MOV A, @Ri
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.acc = self.read_indirect(bus, ptr);
                 self.update_parity();
-                1
             }
             0xE8..=0xEF => {
                 // MOV A, Rn
                 self.acc = self.read_indirect(bus, self.r_addr(opcode & 7));
                 self.update_parity();
-                1
             }
             0xF0 => {
                 // MOVX @DPTR, A
@@ -1379,7 +1301,6 @@ impl Cpu {
                 if (self.xbus_aux & B_DPTR_AUTO_INC) != 0 {
                     self.set_active_dptr(addr.wrapping_add(1));
                 }
-                3
             }
             0xF2 | 0xF3 => {
                 // MOVX @Ri, A (pdata)
@@ -1387,35 +1308,42 @@ impl Cpu {
                 let addr = self.pdata_addr(bus, ri);
                 bus.write_xdata(addr, self.acc);
                 bus.on_watchpoint_xdata(addr, true);
-                3
             }
             0xF4 => {
                 // CPL A
                 self.acc = !self.acc;
                 self.update_parity();
-                1
             }
             0xF5 => {
                 // MOV direct, A
                 let addr = self.fetch8(bus);
                 self.write_direct(bus, addr, self.acc);
-                2
             }
             0xF6 | 0xF7 => {
                 // MOV @Ri, A
                 let ptr = self.read_indirect(bus, self.r_addr(opcode & 1));
                 self.write_indirect(bus, ptr, self.acc);
-                1
             }
             0xF8..=0xFF => {
                 // MOV Rn, A
                 let r_addr = self.r_addr(opcode & 7);
                 self.write_indirect(bus, r_addr, self.acc);
-                1
             }
-        };
+        }
 
-        let cycles = cycles + irq_cycles;
+        let timing = instruction_timing(
+            self.timing_profile,
+            InstructionTimingInput {
+                opcode,
+                pc: pc_before,
+                target_pc: self.pc,
+                branch_taken,
+                movc_addr,
+                prev_opcode: self.prev_opcode,
+            },
+        );
+        self.prev_opcode = Some(opcode);
+        let cycles = timing.cycles + irq_cycles;
 
         if self.safe_mod_cycles > 0 {
             self.safe_mod_cycles = self.safe_mod_cycles.saturating_sub(cycles as u16);
@@ -1430,6 +1358,7 @@ impl Cpu {
             pc_before,
             opcode,
             cycles,
+            odd_penalty: timing.odd_penalty,
             irq_taken,
             invalid_opcode,
             halted_loop,

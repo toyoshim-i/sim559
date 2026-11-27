@@ -42,6 +42,7 @@ pub struct TraceEntry {
     pub sp: u8,
     pub dptr: u16,
     pub irq_taken: Option<u8>,
+    pub odd_penalty: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +253,7 @@ pub struct Simulator {
     pub vcd: VcdTracer,
     pub stimulus: StimulusQueue,
     pub time_ps: u128,
+    time_ps_rem: u128,
     pub firmware_loaded: bool,
     pub breakpoints: BTreeSet<u16>,
     pub watchpoints: Vec<Watchpoint>,
@@ -278,6 +280,7 @@ impl Simulator {
             vcd: VcdTracer::new(),
             stimulus: StimulusQueue::new(),
             time_ps: 0,
+            time_ps_rem: 0,
             firmware_loaded: false,
             breakpoints: BTreeSet::new(),
             watchpoints: Vec::new(),
@@ -337,6 +340,7 @@ impl Simulator {
         if kind == ResetKind::PowerOn {
             self.memory.reset_ram();
             self.time_ps = 0;
+            self.time_ps_rem = 0;
             self.trace.clear();
         }
         self.last_irq_taken = None;
@@ -490,6 +494,9 @@ impl Simulator {
     }
 
     pub fn add_watchpoint(&mut self, target: WatchpointTarget) -> usize {
+        if matches!(target, WatchpointTarget::Gpio { .. }) {
+            self.prev_gpio_snapshot = self.peripherals.gpio.snapshot_pins();
+        }
         let id = self.next_wp_id;
         self.next_wp_id += 1;
         self.watchpoints.push(Watchpoint { id, target });
@@ -499,6 +506,8 @@ impl Simulator {
     pub fn step_one(&mut self, stop_on_halt: bool) -> (u32, Option<StopReason>) {
         self.apply_due_stimuli();
 
+        let cycle_start = self.cpu.cycles;
+        let pre_gpio_regs = self.peripherals.gpio.cpu_regs_snapshot();
         let mut wp_hit = None;
 
         let step_res = {
@@ -522,33 +531,60 @@ impl Simulator {
             self.last_irq_taken = Some(irq);
         }
 
-        self.peripherals
-            .tick(step_res.cycles, &mut self.cpu, &mut self.memory);
-
         let fsys_hz = self.cpu.fsys_hz() as u128;
-        let dt_ps = (step_res.cycles as u128) * 1_000_000_000_000u128 / fsys_hz;
-        self.time_ps += dt_ps;
+        let post_gpio_regs = self.peripherals.gpio.cpu_regs_snapshot();
+        let gpio_changed = post_gpio_regs != pre_gpio_regs;
+        let n = step_res.cycles.max(1);
 
-        // Check GPIO watchpoints
-        let new_gpio = self.peripherals.gpio.snapshot_pins();
-        if wp_hit.is_none() {
-            for wp in &self.watchpoints {
-                if let WatchpointTarget::Gpio { port, pin } = wp.target {
-                    let p = port as usize;
-                    let b = pin as usize;
-                    if p < 6 && b < 8 && new_gpio[p][b] != self.prev_gpio_snapshot[p][b] {
-                        wp_hit = Some((
-                            wp.id,
-                            format!("GPIO P{p}.{b} -> {:?}", new_gpio[p][b]),
-                        ));
-                        break;
+        // Advance peripherals, stimuli, and VCD at 1T granularity, committing CPU GPIO writes
+        // on the final writeback cycle of the instruction.
+        self.cpu.cycles = cycle_start;
+        if gpio_changed && n > 1 {
+            self.peripherals.gpio.restore_cpu_regs(pre_gpio_regs);
+        }
+
+        let has_gpio_wp = self
+            .watchpoints
+            .iter()
+            .any(|w| matches!(w.target, WatchpointTarget::Gpio { .. }));
+        let vcd_active = self.vcd.is_active();
+
+        for sub in 1..=n {
+            if sub == n && gpio_changed && n > 1 {
+                self.peripherals.gpio.restore_cpu_regs(post_gpio_regs);
+            }
+
+            self.cpu.cycles = self.cpu.cycles.wrapping_add(1);
+            let num = 1_000_000_000_000u128 + self.time_ps_rem;
+            self.time_ps += num / fsys_hz;
+            self.time_ps_rem = num % fsys_hz;
+
+            self.apply_due_stimuli();
+            self.peripherals
+                .tick(1, &mut self.cpu, &mut self.memory);
+
+            if has_gpio_wp && wp_hit.is_none() {
+                let new_gpio = self.peripherals.gpio.snapshot_pins();
+                for wp in &self.watchpoints {
+                    if let WatchpointTarget::Gpio { port, pin } = wp.target {
+                        let p = port as usize;
+                        let b = pin as usize;
+                        if p < 6 && b < 8 && new_gpio[p][b] != self.prev_gpio_snapshot[p][b] {
+                            wp_hit = Some((
+                                wp.id,
+                                format!("GPIO P{p}.{b} -> {:?}", new_gpio[p][b]),
+                            ));
+                            break;
+                        }
                     }
                 }
+                self.prev_gpio_snapshot = new_gpio;
+            }
+
+            if vcd_active {
+                self.sample_vcd();
             }
         }
-        self.prev_gpio_snapshot = new_gpio;
-
-        self.sample_vcd();
 
         if self.trace.len() >= MAX_TRACE_ENTRIES {
             self.trace.pop_front();
@@ -566,6 +602,7 @@ impl Simulator {
             sp: self.cpu.sp,
             dptr: self.cpu.active_dptr(),
             irq_taken: step_res.irq_taken,
+            odd_penalty: step_res.odd_penalty,
         });
 
         if self.cpu.sw_reset_pending {

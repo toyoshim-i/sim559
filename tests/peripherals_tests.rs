@@ -174,7 +174,8 @@ fn test_pwm1_and_gpio_pin_resolution() {
         0x75, PWM_CYCLE, 0x04,
         0x75, PWM_DATA, 0x02,
         0x75, PWM_CTRL, 0x08, // bPWM_OUT_EN
-        0x80, 0xFE,
+        0x00,                 // NOP (1T)
+        0x80, 0xFD,           // SJMP -3 (4T => 5T loop, coprime to 4-cycle PWM period)
     ];
     sim.load_binary(&code, 0, true);
     sim.run(RunConfig {

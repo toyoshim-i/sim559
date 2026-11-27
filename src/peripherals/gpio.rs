@@ -41,7 +41,7 @@ impl LogicLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortRegs {
     pub latch: u8,
     pub dir: u8,
@@ -65,6 +65,19 @@ pub struct PinEdges {
     pub cap1: (bool, bool),
     pub cap2: (bool, bool),
     pub cap3: (bool, bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpioCpuRegsSnapshot {
+    pub ports: [PortRegs; 4],
+    pub p4_out: u8,
+    pub p4_dir: u8,
+    pub p4_pu: u8,
+    pub port_cfg: u8,
+    pub pin_func: u8,
+    pub p4_cfg: u8,
+    pub p1_ie: u8,
+    pub gpio_ie: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +147,32 @@ impl Gpio {
         let ext = self.external;
         *self = Self::new();
         self.external = ext;
+    }
+
+    pub fn cpu_regs_snapshot(&self) -> GpioCpuRegsSnapshot {
+        GpioCpuRegsSnapshot {
+            ports: self.ports,
+            p4_out: self.p4_out,
+            p4_dir: self.p4_dir,
+            p4_pu: self.p4_pu,
+            port_cfg: self.port_cfg,
+            pin_func: self.pin_func,
+            p4_cfg: self.p4_cfg,
+            p1_ie: self.p1_ie,
+            gpio_ie: self.gpio_ie,
+        }
+    }
+
+    pub fn restore_cpu_regs(&mut self, snap: GpioCpuRegsSnapshot) {
+        self.ports = snap.ports;
+        self.p4_out = snap.p4_out;
+        self.p4_dir = snap.p4_dir;
+        self.p4_pu = snap.p4_pu;
+        self.port_cfg = snap.port_cfg;
+        self.pin_func = snap.pin_func;
+        self.p4_cfg = snap.p4_cfg;
+        self.p1_ie = snap.p1_ie;
+        self.gpio_ie = snap.gpio_ie;
     }
 
     pub fn clear_alt_outputs(&mut self) {

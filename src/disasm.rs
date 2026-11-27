@@ -135,7 +135,7 @@ where
         0xA2 => (format!("MOV C, {}", fmt_bit(b1)), 2),
         0xA3 => ("INC DPTR".to_string(), 1),
         0xA4 => ("MUL AB".to_string(), 1),
-        0xA5 => ("DB 0xA5 ; undefined".to_string(), 1),
+        0xA5 => ("MOVX @DPTR1++, A ; 0xA5".to_string(), 1),
         0xA6 | 0xA7 => (format!("MOV @R{}, {}", op & 1, fmt_direct(b1)), 2),
         0xA8..=0xAF => (format!("MOV R{}, {}", op & 7, fmt_direct(b1)), 2),
         0xB0 => (format!("ANL C, /{}", fmt_bit(b1)), 2),

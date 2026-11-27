@@ -23,3 +23,12 @@ category: guide
 - **PWM1/PWM2**: `P2.4/P2.5` or `P4.3/P4.5` (`PIN_FUNC.bPWM1_PIN_X`).
 - **Timer3 PWM3/CAP3**: `P1.2` or `P4.2` (`PIN_FUNC.bTMR3_PIN_X`).
 - **SPI0**: `P1.4-P1.7`, alternate `SCS/SCK` on `P4.6/P4.7` (`P4_CFG.bSPI0_PIN_X`).
+
+## Instruction Timing (WCH CH55X Official 1T Model)
+
+`sim559` models the WCH E8051 1T core per WCH's official `CH55X 汇编指令说明`:
+
+- **Non-jump instructions**: Cycles equal the instruction byte length (including `MOVX`, `MUL AB`, `DIV AB`, and WCH's 1-byte `0xA5` `MOVX @DPTR1++, A` fast copy on CH559).
+- **Conditional branches not taken**: Cycles equal the instruction byte length (2 or 3 cycles).
+- **Taken branches, calls, returns, and `MOVC`**: Base cycle penalties plus `+1T` per odd Flash/address alignment (`pc & 1` and/or `target_pc & 1` / table address, matching WCH's 4/5, 5/6, and 5/6/7 cycle rules).
+- **1T peripheral & VCD stepping**: Peripherals, external stimuli, and VCD sampling advance 1 clock cycle at a time, with CPU GPIO register/latch writes committed on the final cycle of each instruction.

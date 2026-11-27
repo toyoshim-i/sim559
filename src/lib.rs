@@ -7,4 +7,5 @@ pub mod peripherals;
 pub mod sfr;
 pub mod sim;
 pub mod stimulus;
+pub mod timing;
 pub mod vcd;

@@ -1,12 +1,14 @@
 ---
 id: E003
-title: Undefined 8051 Opcode 0xA5 (E003)
-summary: CPU encountered undefined MCS-51 opcode 0xA5, often caused by executing erased Flash (0xFF) or misaligned jump.
+title: Unexpected Execution & CH559 0xA5 Fast Copy (E003)
+summary: Diagnosing runaway execution or invalid control-flow jumps in CH559 Code Flash via trace and disassembly.
 category: rule
 ---
-# E003: Undefined Opcode 0xA5
+# E003: Unexpected Execution & CH559 Opcode `0xA5`
 
-Opcode `0xA5` is reserved/undefined in the MCS-51 / E8051 instruction set.
+While `0xA5` is reserved/undefined in the generic MCS-51 specification, WCH's CH55X E8051 core implements `0xA5` as the 1-byte, 1-cycle **XRAM fast copy instruction** (`MOVX @DPTR1++, A` — writes `A` to `xdata[DPTR1]` and increments `DPTR1`).
+
+If firmware executes unintended instructions (for example jumping into erased `0xFF` Flash or miscomputing a `MOVX @DPTR1++, A` loop), use the inspection tools below.
 
 ## Troubleshooting
 

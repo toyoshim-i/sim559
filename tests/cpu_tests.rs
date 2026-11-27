@@ -188,9 +188,9 @@ fn test_irq_trace_disasm_latency_and_reti_inhibit() {
     // Continuous level-triggered INT0 (IT0=0, P3.2=Low)
     sim.peripherals.gpio.set_external(3, 2, PinDrive::Low);
 
-    // Step 1: LJMP 0x0100
+    // Step 1: LJMP 0x0100 (even target 0x0100 => 5 cycles under WCH CH559 timing)
     let (c1, _) = sim.step_one(false);
-    assert_eq!(c1, 4);
+    assert_eq!(c1, 5);
     assert_eq!(sim.trace.back().unwrap().pc, 0x0000);
     // Step 2: MOV IE, #0x81 (sets irq_inhibit_one)
     let _ = sim.step_one(false);
@@ -287,4 +287,91 @@ fn test_extra_opcodes_and_sw_reset_keep() {
     assert_eq!(sim.memory.read_iram(0x32), 0x1D);
     assert_eq!(sim.memory.xram[0x0410], 0x1D);
     assert_eq!(sim.memory.read_iram(0x20), 0x00);
+}
+
+#[test]
+fn test_ch559_opcode_a5_fast_xram_copy() {
+    let mut sim = Simulator::new();
+    // WCH CH55X official 0xA5 XRAM fast copy loop:
+    //   0x0000: INC XBUS_AUX (05 A2) -> select DPTR1
+    //   0x0002: MOV DPTR, #0x0200 (90 02 00)
+    //   0x0005: DEC XBUS_AUX (15 A2) -> select DPTR0
+    //   0x0007: MOV DPTR, #0x0100 (90 01 00)
+    //   0x000A: MOV R7, #0x04 (7F 04)
+    //   0x000C: MOVX A, @DPTR (E0)
+    //   0x000D: INC DPTR (A3)
+    //   0x000E: DB 0xA5 (MOVX @DPTR1++, A)
+    //   0x000F: DJNZ R7, -5 (DF FB -> 0x000C)
+    //   0x0011: SJMP $ (80 FE)
+    let prog = [
+        0x05, 0xA2, 0x90, 0x02, 0x00, 0x15, 0xA2, 0x90, 0x01, 0x00, 0x7F, 0x04, 0xE0, 0xA3, 0xA5,
+        0xDF, 0xFB, 0x80, 0xFE,
+    ];
+    sim.load_binary(&prog, 0x0000, true);
+    sim.memory.xram[0x0100..0x0104].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+
+    let mut saw_a5 = false;
+    for _ in 0..40 {
+        let pc_before = sim.cpu.pc;
+        let (cyc, stop) = sim.step_one(true);
+        if pc_before == 0x000E {
+            saw_a5 = true;
+            assert_eq!(cyc, 1, "0xA5 must execute in 1 cycle");
+            assert!(sim.trace.back().unwrap().disasm.contains("0xA5"));
+        }
+        if matches!(stop, Some(StopReason::HaltLoop { .. })) {
+            break;
+        }
+    }
+    assert!(saw_a5);
+    assert_eq!(&sim.memory.xram[0x0200..0x0204], &[0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(sim.cpu.dptr[1], 0x0204);
+}
+
+#[test]
+fn test_ch559_odd_address_branch_and_movc_penalties() {
+    let mut sim = Simulator::new();
+    // Place test sequences covering even/odd LJMP, SJMP, DJNZ, LCALL/RET, MOVC:
+    // 0x0000: LJMP 0x0101 (odd target => 6T)
+    sim.load_binary(&[0x02, 0x01, 0x01], 0x0000, true);
+    // 0x0101: MOV R0, #0x02 (78 02) -> ends at 0x0103 (odd)
+    // 0x0103: DJNZ R0, 0x0103 (DF FE: odd pc -> odd target => 6T when taken, 2T when not)
+    // 0x0105: SJMP 0x0108 (80 01: even target => 4T)
+    // 0x0108: LCALL 0x0200 (12 02 00: even target => 5T, pushes 0x010B [odd!])
+    // 0x010B: NOP (00)
+    // 0x010C: MOV DPTR, #0x0300 (90 03 00)
+    // 0x010F: CLR A (E4) -> 0x0110 (even)
+    // 0x0110: MOVC A, @A+DPTR (93: even pc, even table 0x0300 => 5T)
+    // 0x0111: INC A (04) -> 0x0112 (even)
+    // 0x0112: SJMP $ (80 FE)
+    sim.memory.code[0x0101..0x0114].copy_from_slice(&[
+        0x78, 0x02, // 0x0101
+        0xD8, 0xFE, // 0x0103: DJNZ R0, 0x0103
+        0x80, 0x01, // 0x0105: SJMP 0x0108
+        0x00,       // 0x0107: padding
+        0x12, 0x02, 0x00, // 0x0108: LCALL 0x0200 (ret=0x010B odd)
+        0x00,       // 0x010B
+        0x90, 0x03, 0x00, // 0x010C
+        0xE4,       // 0x010F
+        0x93,       // 0x0110: MOVC A, @A+DPTR (0x0300)
+        0x04,       // 0x0111
+        0x80, 0xFE, // 0x0112
+    ]);
+    // 0x0200: RET (22 -> returns to odd 0x010B => 5T)
+    sim.memory.code[0x0200] = 0x22;
+    sim.memory.code[0x0300] = 0x77;
+
+    assert_eq!(sim.step_one(false).0, 6); // 0x0000 LJMP 0x0101 (odd target)
+    assert_eq!(sim.step_one(false).0, 2); // 0x0101 MOV R0, #2
+    assert_eq!(sim.step_one(false).0, 6); // 0x0103 DJNZ taken (odd->odd)
+    assert_eq!(sim.trace.back().unwrap().odd_penalty, 2);
+    assert_eq!(sim.step_one(false).0, 2); // 0x0103 DJNZ not taken
+    assert_eq!(sim.step_one(false).0, 4); // 0x0105 SJMP 0x0108 (even target)
+    assert_eq!(sim.step_one(false).0, 5); // 0x0108 LCALL 0x0200 (even target)
+    assert_eq!(sim.step_one(false).0, 5); // 0x0200 RET to 0x010B (odd return)
+    assert_eq!(sim.step_one(false).0, 1); // 0x010B NOP
+    assert_eq!(sim.step_one(false).0, 3); // 0x010C MOV DPTR
+    assert_eq!(sim.step_one(false).0, 1); // 0x010F CLR A
+    assert_eq!(sim.step_one(false).0, 5); // 0x0110 MOVC (even pc, even tbl)
+    assert_eq!(sim.cpu.acc, 0x77);
 }
