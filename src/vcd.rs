@@ -44,11 +44,27 @@ pub struct VcdSnapshot {
     pub usb_h1_attach: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SignalKind {
+    SysPc,
+    SysIrqActive,
+    SysIrqNum,
+    SysSafeMode,
+    GpioPort(u8),
+    GpioPin(u8, u8),
+    TimerOvf(u8),
+    Pwm(u8),
+    UartPin(u8, bool),
+    SpiPin(u8, u8),
+    UsbFlag(u8),
+}
+
 #[derive(Debug, Clone)]
 struct SignalDef {
     id: String,
     name: String,
     width: u8,
+    kind: SignalKind,
 }
 
 fn make_vcd_id(index: usize) -> String {
@@ -66,6 +82,30 @@ fn make_vcd_id(index: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
+fn encode_pin(level: LogicLevel) -> u32 {
+    match level {
+        LogicLevel::Low => 0,
+        LogicLevel::High => 1,
+        LogicLevel::HighZ => 2,
+    }
+}
+
+fn decode_pin_char(code: u32) -> char {
+    match code {
+        0 => '0',
+        1 => '1',
+        _ => 'z',
+    }
+}
+
+fn encode_port(pins: &[LogicLevel; 8]) -> u32 {
+    let mut packed = 0u32;
+    for (i, &lvl) in pins.iter().enumerate() {
+        packed |= encode_pin(lvl) << (i * 2);
+    }
+    packed
+}
+
 fn format_vec(val: u32, width: u8) -> String {
     let mut s = String::with_capacity(width as usize + 1);
     s.push('b');
@@ -75,11 +115,11 @@ fn format_vec(val: u32, width: u8) -> String {
     s
 }
 
-fn port_vec_value(pins: &[LogicLevel; 8]) -> String {
+fn format_port_vec(packed: u32) -> String {
     let mut s = String::with_capacity(9);
     s.push('b');
     for i in (0..8).rev() {
-        s.push(pins[i].to_vcd_char());
+        s.push(decode_pin_char((packed >> (i * 2)) & 0x03));
     }
     s
 }
@@ -90,9 +130,10 @@ pub struct VcdTracer {
     writer: Option<BufWriter<File>>,
     groups: HashSet<String>,
     signals: Vec<SignalDef>,
-    last_values: Vec<Option<String>>,
+    last_values: Vec<Option<u32>>,
     last_time_ns: Option<u64>,
     header_written: bool,
+    pub last_error: Option<String>,
     pub transitions: VecDeque<VcdTransition>,
     pub total_transitions: u64,
 }
@@ -114,6 +155,7 @@ impl VcdTracer {
             last_values: Vec::new(),
             last_time_ns: None,
             header_written: false,
+            last_error: None,
             transitions: VecDeque::new(),
             total_transitions: 0,
         }
@@ -134,6 +176,10 @@ impl VcdTracer {
         self.path.as_deref()
     }
 
+    pub fn last_time_ns(&self) -> Option<u64> {
+        self.last_time_ns
+    }
+
     pub fn groups(&self) -> Vec<String> {
         let mut g: Vec<String> = self.groups.iter().cloned().collect();
         g.sort();
@@ -148,45 +194,59 @@ impl VcdTracer {
         };
 
         self.signals.clear();
-        let mut add = |group: &'static str, name: String, width: u8| {
+        let mut add = |group: &'static str, name: String, width: u8, kind: SignalKind| {
             if self.groups.contains(group) {
                 let id = make_vcd_id(self.signals.len());
                 self.signals.push(SignalDef {
                     id,
                     name,
                     width,
+                    kind,
                 });
             }
         };
 
-        add("sys", "sys.pc".to_string(), 16);
-        add("sys", "sys.irq_active".to_string(), 1);
-        add("sys", "sys.irq_num".to_string(), 4);
-        add("sys", "sys.safe_mode".to_string(), 1);
+        add("sys", "sys.pc".to_string(), 16, SignalKind::SysPc);
+        add("sys", "sys.irq_active".to_string(), 1, SignalKind::SysIrqActive);
+        add("sys", "sys.irq_num".to_string(), 4, SignalKind::SysIrqNum);
+        add("sys", "sys.safe_mode".to_string(), 1, SignalKind::SysSafeMode);
 
         for port in 0..6u8 {
-            add("gpio", format!("gpio.p{port}.port"), 8);
+            add("gpio", format!("gpio.p{port}.port"), 8, SignalKind::GpioPort(port));
             for pin in 0..8u8 {
-                add("gpio", format!("gpio.p{port}.p{port}_{pin}"), 1);
+                add("gpio", format!("gpio.p{port}.p{port}_{pin}"), 1, SignalKind::GpioPin(port, pin));
             }
         }
 
-        for name in ["t0_ovf", "t1_ovf", "t2_ovf", "t3_ovf", "pwm1", "pwm2", "pwm3"] {
-            add("timers", format!("timers.{name}"), 1);
+        for (idx, name) in ["t0_ovf", "t1_ovf", "t2_ovf", "t3_ovf"].into_iter().enumerate() {
+            add("timers", format!("timers.{name}"), 1, SignalKind::TimerOvf(idx as u8));
         }
-        for name in ["uart0_tx", "uart0_rx", "uart1_tx", "uart1_rx"] {
-            add("uart", format!("uart.{name}"), 1);
+        for (idx, name) in ["pwm1", "pwm2", "pwm3"].into_iter().enumerate() {
+            add("timers", format!("timers.{name}"), 1, SignalKind::Pwm(idx as u8));
         }
-        for name in ["spi0_sck", "spi0_mosi", "spi0_miso", "spi1_sck", "spi1_mosi", "spi1_miso"] {
-            add("spi", format!("spi.{name}"), 1);
+        add("uart", "uart.uart0_tx".to_string(), 1, SignalKind::UartPin(0, true));
+        add("uart", "uart.uart0_rx".to_string(), 1, SignalKind::UartPin(0, false));
+        add("uart", "uart.uart1_tx".to_string(), 1, SignalKind::UartPin(1, true));
+        add("uart", "uart.uart1_rx".to_string(), 1, SignalKind::UartPin(1, false));
+
+        for (idx, name) in ["spi0_sck", "spi0_mosi", "spi0_miso"].into_iter().enumerate() {
+            add("spi", format!("spi.{name}"), 1, SignalKind::SpiPin(0, idx as u8));
         }
-        for name in ["usb_bus_rst", "usb_transfer", "usb_h0_attach", "usb_h1_attach"] {
-            add("usb", format!("usb.{name}"), 1);
+        for (idx, name) in ["spi1_sck", "spi1_mosi", "spi1_miso"].into_iter().enumerate() {
+            add("spi", format!("spi.{name}"), 1, SignalKind::SpiPin(1, idx as u8));
+        }
+
+        for (idx, name) in ["usb_bus_rst", "usb_transfer", "usb_h0_attach", "usb_h1_attach"]
+            .into_iter()
+            .enumerate()
+        {
+            add("usb", format!("usb.{name}"), 1, SignalKind::UsbFlag(idx as u8));
         }
 
         self.last_values = vec![None; self.signals.len()];
         self.last_time_ns = None;
         self.header_written = false;
+        self.last_error = None;
         self.transitions.clear();
         self.total_transitions = 0;
 
@@ -242,9 +302,9 @@ impl VcdTracer {
                     writeln!(
                         w,
                         "$var wire {} {} {}[{}:0] $end",
+                        sig.width,
                         sig.id,
                         leaf,
-                        sig.width,
                         sig.width - 1
                     )?;
                 }
@@ -260,47 +320,51 @@ impl VcdTracer {
         Ok(())
     }
 
-    fn eval_signal(&self, name: &str, snap: &VcdSnapshot) -> String {
-        match name {
-            "sys.pc" => format_vec(snap.pc as u32, 16),
-            "sys.irq_active" => if snap.irq_active { "1" } else { "0" }.to_string(),
-            "sys.irq_num" => format_vec(snap.irq_num as u32, 4),
-            "sys.safe_mode" => if snap.safe_mode { "1" } else { "0" }.to_string(),
-            "timers.t0_ovf" => if snap.t0_ovf { "1" } else { "0" }.to_string(),
-            "timers.t1_ovf" => if snap.t1_ovf { "1" } else { "0" }.to_string(),
-            "timers.t2_ovf" => if snap.t2_ovf { "1" } else { "0" }.to_string(),
-            "timers.t3_ovf" => if snap.t3_ovf { "1" } else { "0" }.to_string(),
-            "timers.pwm1" => if snap.pwm1 { "1" } else { "0" }.to_string(),
-            "timers.pwm2" => if snap.pwm2 { "1" } else { "0" }.to_string(),
-            "timers.pwm3" => if snap.pwm3 { "1" } else { "0" }.to_string(),
-            "uart.uart0_tx" => if snap.uart0_tx { "1" } else { "0" }.to_string(),
-            "uart.uart0_rx" => if snap.uart0_rx { "1" } else { "0" }.to_string(),
-            "uart.uart1_tx" => if snap.uart1_tx { "1" } else { "0" }.to_string(),
-            "uart.uart1_rx" => if snap.uart1_rx { "1" } else { "0" }.to_string(),
-            "spi.spi0_sck" => if snap.spi0_sck { "1" } else { "0" }.to_string(),
-            "spi.spi0_mosi" => if snap.spi0_mosi { "1" } else { "0" }.to_string(),
-            "spi.spi0_miso" => if snap.spi0_miso { "1" } else { "0" }.to_string(),
-            "spi.spi1_sck" => if snap.spi1_sck { "1" } else { "0" }.to_string(),
-            "spi.spi1_mosi" => if snap.spi1_mosi { "1" } else { "0" }.to_string(),
-            "spi.spi1_miso" => if snap.spi1_miso { "1" } else { "0" }.to_string(),
-            "usb.usb_bus_rst" => if snap.usb_bus_rst { "1" } else { "0" }.to_string(),
-            "usb.usb_transfer" => if snap.usb_transfer { "1" } else { "0" }.to_string(),
-            "usb.usb_h0_attach" => if snap.usb_h0_attach { "1" } else { "0" }.to_string(),
-            "usb.usb_h1_attach" => if snap.usb_h1_attach { "1" } else { "0" }.to_string(),
-            _ => {
-                if let Some(rest) = name.strip_prefix("gpio.p") {
-                    let port = rest.as_bytes().first().map(|b| b - b'0').unwrap_or(0) as usize;
-                    if rest.ends_with(".port") {
-                        return port_vec_value(&snap.pins[port]);
-                    }
-                    if let Some((_, pin_s)) = rest.rsplit_once('_') {
-                        if let Ok(pin) = pin_s.parse::<usize>() {
-                            return snap.pins[port][pin].to_vcd_char().to_string();
-                        }
-                    }
+    #[inline]
+    fn eval_raw(kind: SignalKind, snap: &VcdSnapshot) -> u32 {
+        match kind {
+            SignalKind::SysPc => snap.pc as u32,
+            SignalKind::SysIrqActive => u32::from(snap.irq_active),
+            SignalKind::SysIrqNum => (snap.irq_num & 0x0F) as u32,
+            SignalKind::SysSafeMode => u32::from(snap.safe_mode),
+            SignalKind::GpioPort(p) => encode_port(&snap.pins[p as usize]),
+            SignalKind::GpioPin(p, b) => encode_pin(snap.pins[p as usize][b as usize]),
+            SignalKind::TimerOvf(0) => u32::from(snap.t0_ovf),
+            SignalKind::TimerOvf(1) => u32::from(snap.t1_ovf),
+            SignalKind::TimerOvf(2) => u32::from(snap.t2_ovf),
+            SignalKind::TimerOvf(_) => u32::from(snap.t3_ovf),
+            SignalKind::Pwm(0) => u32::from(snap.pwm1),
+            SignalKind::Pwm(1) => u32::from(snap.pwm2),
+            SignalKind::Pwm(_) => u32::from(snap.pwm3),
+            SignalKind::UartPin(0, true) => u32::from(snap.uart0_tx),
+            SignalKind::UartPin(0, false) => u32::from(snap.uart0_rx),
+            SignalKind::UartPin(_, true) => u32::from(snap.uart1_tx),
+            SignalKind::UartPin(_, false) => u32::from(snap.uart1_rx),
+            SignalKind::SpiPin(0, 0) => u32::from(snap.spi0_sck),
+            SignalKind::SpiPin(0, 1) => u32::from(snap.spi0_mosi),
+            SignalKind::SpiPin(0, _) => u32::from(snap.spi0_miso),
+            SignalKind::SpiPin(_, 0) => u32::from(snap.spi1_sck),
+            SignalKind::SpiPin(_, 1) => u32::from(snap.spi1_mosi),
+            SignalKind::SpiPin(_, _) => u32::from(snap.spi1_miso),
+            SignalKind::UsbFlag(0) => u32::from(snap.usb_bus_rst),
+            SignalKind::UsbFlag(1) => u32::from(snap.usb_transfer),
+            SignalKind::UsbFlag(2) => u32::from(snap.usb_h0_attach),
+            SignalKind::UsbFlag(_) => u32::from(snap.usb_h1_attach),
+        }
+    }
+
+    fn format_raw(sig: &SignalDef, raw: u32) -> String {
+        match sig.kind {
+            SignalKind::GpioPort(_) => format_port_vec(raw),
+            SignalKind::GpioPin(_, _) => decode_pin_char(raw).to_string(),
+            _ if sig.width == 1 => {
+                if raw != 0 {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
                 }
-                "0".to_string()
             }
+            _ => format_vec(raw, sig.width),
         }
     }
 
@@ -313,13 +377,13 @@ impl VcdTracer {
             self.write_header()?;
         }
 
-        let mut changed: Vec<(usize, String)> = Vec::new();
-        for idx in 0..self.signals.len() {
-            let name = self.signals[idx].name.clone();
-            let val = self.eval_signal(&name, snap);
-            let same = self.last_values[idx].as_deref() == Some(val.as_str());
-            if is_initial || !same {
-                changed.push((idx, val));
+        let emit_time_ns = self.last_time_ns.map_or(time_ns, |prev| time_ns.max(prev));
+
+        let mut changed: Vec<(usize, u32)> = Vec::new();
+        for (idx, sig) in self.signals.iter().enumerate() {
+            let raw = Self::eval_raw(sig.kind, snap);
+            if is_initial || self.last_values[idx] != Some(raw) {
+                changed.push((idx, raw));
             }
         }
 
@@ -327,11 +391,17 @@ impl VcdTracer {
             return Ok(());
         }
 
+        let mut formatted: Vec<(usize, u32, String)> = Vec::with_capacity(changed.len());
+        for (idx, raw) in changed {
+            let val_str = Self::format_raw(&self.signals[idx], raw);
+            formatted.push((idx, raw, val_str));
+        }
+
         if is_initial {
             if let Some(w) = self.writer.as_mut() {
-                writeln!(w, "#{time_ns}")?;
+                writeln!(w, "#{emit_time_ns}")?;
                 writeln!(w, "$dumpvars")?;
-                for (idx, val) in &changed {
+                for (idx, _, val) in &formatted {
                     let sig = &self.signals[*idx];
                     if sig.width == 1 {
                         writeln!(w, "{val}{}", sig.id)?;
@@ -341,14 +411,14 @@ impl VcdTracer {
                 }
                 writeln!(w, "$end")?;
             }
-            self.last_time_ns = Some(time_ns);
+            self.last_time_ns = Some(emit_time_ns);
         } else {
-            let emit_ts = self.last_time_ns != Some(time_ns);
+            let emit_ts = self.last_time_ns != Some(emit_time_ns);
             if let Some(w) = self.writer.as_mut() {
                 if emit_ts {
-                    writeln!(w, "#{time_ns}")?;
+                    writeln!(w, "#{emit_time_ns}")?;
                 }
-                for (idx, val) in &changed {
+                for (idx, _, val) in &formatted {
                     let sig = &self.signals[*idx];
                     if sig.width == 1 {
                         writeln!(w, "{val}{}", sig.id)?;
@@ -357,18 +427,18 @@ impl VcdTracer {
                     }
                 }
             }
-            self.last_time_ns = Some(time_ns);
+            self.last_time_ns = Some(emit_time_ns);
         }
 
-        for (idx, val) in changed {
+        for (idx, raw, val) in formatted {
             let sig_name = self.signals[idx].name.clone();
-            self.last_values[idx] = Some(val.clone());
+            self.last_values[idx] = Some(raw);
             self.total_transitions += 1;
             if self.transitions.len() >= MAX_RING_TRANSITIONS {
                 self.transitions.pop_front();
             }
             self.transitions.push_back(VcdTransition {
-                time_ns,
+                time_ns: emit_time_ns,
                 signal: sig_name,
                 value: val,
             });

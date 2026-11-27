@@ -375,7 +375,10 @@ impl Simulator {
     pub fn sample_vcd(&mut self) {
         if self.vcd.is_active() {
             let snap = self.vcd_snapshot();
-            let _ = self.vcd.sample(self.time_ns(), &snap);
+            let t = self.time_ns();
+            if let Err(e) = self.vcd.sample(t, &snap) {
+                self.vcd.last_error = Some(e.to_string());
+            }
         }
     }
 
